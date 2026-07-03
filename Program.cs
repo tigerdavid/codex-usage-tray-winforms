@@ -1,0 +1,476 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Text.Json;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+
+namespace CodexUsageTray;
+
+internal sealed class AppConfig
+{
+    public int RefreshSeconds { get; set; } = 60;
+    public string ProxyUrl { get; set; } = "http://127.0.0.1:7897";
+    public string AuthPath { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "auth.json");
+    public string Endpoint { get; set; } = "https://chatgpt.com/backend-api/wham/usage";
+    public int TimeoutMs { get; set; } = 10000;
+    public bool ShowFloatingWindow { get; set; } = true;
+    public bool AutoStart { get; set; } = false;
+    public bool NotificationsEnabled { get; set; } = true;
+    public int NotifyThresholdPercent { get; set; } = 20;
+    public int NotifyCooldownMinutes { get; set; } = 60;
+    public DateTime LastLowNotifyAt { get; set; } = DateTime.MinValue;
+}
+
+internal sealed class UsageWindow
+{
+    public double UsedPercent { get; init; }
+    public double RemainingPercent => Math.Clamp(100.0 - UsedPercent, 0, 100);
+    public DateTimeOffset? ResetAt { get; init; }
+}
+
+internal sealed class UsageInfo
+{
+    public string? PlanType { get; init; }
+    public UsageWindow? Primary { get; init; }
+    public UsageWindow? Secondary { get; init; }
+    public string Summary()
+    {
+        var parts = new System.Collections.Generic.List<string>();
+        if (Primary != null) parts.Add($"5H {Primary.RemainingPercent:0}%");
+        if (Secondary != null) parts.Add($"W {Secondary.RemainingPercent:0}%");
+        return parts.Count == 0 ? "Codex ?" : string.Join(" | ", parts);
+    }
+    public string NextResetText()
+    {
+        var now = DateTimeOffset.Now;
+        var items = new System.Collections.Generic.List<(string Name, DateTimeOffset Time)>();
+        if (Primary?.ResetAt is DateTimeOffset p && p > now) items.Add(("5H", p));
+        if (Secondary?.ResetAt is DateTimeOffset s && s > now) items.Add(("W", s));
+        if (items.Count == 0) return "";
+        items.Sort((a,b) => a.Time.CompareTo(b.Time));
+        var diff = items[0].Time - now;
+        var totalMin = Math.Max(0, (int)Math.Ceiling(diff.TotalMinutes));
+        var h = totalMin / 60;
+        var m = totalMin % 60;
+        var text = h <= 0 ? $"{m}m" : (m == 0 ? $"{h}h" : $"{h}h{m}m");
+        return $"Next reset {items[0].Name}: {text}";
+    }
+    public string Level()
+    {
+        var vals = new System.Collections.Generic.List<double>();
+        if (Primary != null) vals.Add(Primary.RemainingPercent);
+        if (Secondary != null) vals.Add(Secondary.RemainingPercent);
+        if (vals.Count == 0) return "unknown";
+        var min = vals.Min();
+        return min <= 5 ? "danger" : min <= 20 ? "warn" : "ok";
+    }
+}
+
+internal static class Program
+{
+    private static readonly string AppDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CodexUsageTrayWinForms");
+    private static readonly string ConfigPath = Path.Combine(AppDir, "config.json");
+    private static AppConfig Config = new();
+    private static NotifyIcon Tray = null!;
+    private static System.Windows.Forms.Timer Timer = null!;
+    private static FloatingForm? Floating;
+    private static SettingsForm? Settings;
+    private static UsageInfo? LastUsage;
+    private static string LastError = "启动中";
+    private static bool IsRefreshing = false;
+
+    [STAThread]
+    public static void Main()
+    {
+        using var mutex = new System.Threading.Mutex(true, "CodexUsageTrayWinForms.SingleInstance", out var created);
+        if (!created) return;
+        ApplicationConfiguration.Initialize();
+        LoadConfig();
+        Tray = new NotifyIcon { Visible = true, Text = "Codex Usage", Icon = MakeIcon("?", "unknown") };
+        Tray.DoubleClick += (_, _) => ShowSettings();
+        BuildMenu();
+        if (Config.ShowFloatingWindow) ShowFloating();
+        Timer = new System.Windows.Forms.Timer { Interval = Math.Max(10, Config.RefreshSeconds) * 1000 };
+        Timer.Tick += async (_, _) => await RefreshUsage();
+        Timer.Start();
+        _ = RefreshUsage();
+        Application.Run();
+    }
+
+    private static void LoadConfig()
+    {
+        Directory.CreateDirectory(AppDir);
+        if (File.Exists(ConfigPath))
+        {
+            try { Config = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(ConfigPath)) ?? new AppConfig(); } catch { Config = new AppConfig(); }
+        }
+    }
+    private static void SaveConfig()
+    {
+        Directory.CreateDirectory(AppDir);
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(Config, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    private static void BuildMenu()
+    {
+        var menu = new ContextMenuStrip();
+        menu.Items.Add(new ToolStripMenuItem(LastUsage?.Summary() ?? $"状态: {LastError}") { Enabled = false });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("立即刷新", null, async (_, _) => await RefreshUsage());
+        menu.Items.Add("设置...", null, (_, _) => ShowSettings());
+        menu.Items.Add(Config.ShowFloatingWindow ? "隐藏悬浮窗" : "显示悬浮窗", null, (_, _) => { Config.ShowFloatingWindow = !Config.ShowFloatingWindow; SaveConfig(); if (Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; } BuildMenu(); });
+        menu.Items.Add("打开 Codex 登录", null, (_, _) => StartCodexLogin());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("退出", null, (_, _) => { Tray.Visible = false; Application.Exit(); });
+        Tray.ContextMenuStrip = menu;
+    }
+
+    private static void ShowFloating()
+    {
+        if (Floating is { IsDisposed: false }) return;
+        Floating = new FloatingForm();
+        Floating.Show();
+        UpdateUi();
+    }
+    private static void ShowSettings()
+    {
+        if (Settings is { IsDisposed: false }) { Settings.Activate(); return; }
+        Settings = new SettingsForm(Config, SaveSettingsFromDialog, StartCodexLogin);
+        Settings.Show();
+    }
+    private static void SaveSettingsFromDialog(AppConfig cfg)
+    {
+        Config = cfg;
+        Config.RefreshSeconds = Math.Max(10, Config.RefreshSeconds);
+        Timer.Interval = Config.RefreshSeconds * 1000;
+        ApplyAutoStart();
+        SaveConfig();
+        BuildMenu();
+        if (Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; }
+        _ = RefreshUsage();
+    }
+    private static void ApplyAutoStart()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true);
+            if (Config.AutoStart) key?.SetValue("CodexUsageTray", $"\"{Application.ExecutablePath}\"");
+            else key?.DeleteValue("CodexUsageTray", false);
+        } catch { }
+    }
+
+    private static async Task RefreshUsage()
+    {
+        if (IsRefreshing) return;
+        IsRefreshing = true;
+        try
+        {
+            var usage = await FetchUsage();
+            LastUsage = usage;
+            LastError = "";
+            UpdateUi();
+            MaybeNotify(usage);
+        }
+        catch (Exception ex)
+        {
+            LastError = NormalizeNetworkError(ex);
+            // If we already have a valid reading, keep showing it instead of flashing an SSL/proxy error.
+            if (LastUsage == null) UpdateUi();
+            else Settings?.SetStatus("最近一次刷新失败：" + LastError + "\r\n当前悬浮窗保留上一次成功结果。");
+        }
+        finally
+        {
+            IsRefreshing = false;
+        }
+    }
+
+    private static string NormalizeNetworkError(Exception ex)
+    {
+        var msg = ex.Message;
+        if (msg.Contains("SSL", StringComparison.OrdinalIgnoreCase) || msg.Contains("authentication", StringComparison.OrdinalIgnoreCase))
+            return msg + "；通常是代理端口不可用、Clash 未启动/端口不对，或代理连接被重置。";
+        return msg;
+    }
+    private static void UpdateUi()
+    {
+        var level = LastUsage?.Level() ?? "danger";
+        var summary = LastUsage?.Summary() ?? "Codex error";
+        Tray.Icon = MakeIcon(LastUsage?.Primary != null ? Math.Round(LastUsage.Primary.RemainingPercent).ToString("0") : "?", level);
+        Tray.Text = LastUsage != null ? $"{summary}\n{LastUsage.NextResetText()}" : LastError.Truncate(60);
+        Floating?.SetStatus(summary, LastUsage?.NextResetText() ?? LastError, level, LastUsage != null);
+        Settings?.SetStatus(LastUsage != null ? $"{summary}\r\n{LastUsage.NextResetText()}" : LastError);
+        BuildMenu();
+    }
+
+    private static async Task<UsageInfo> FetchUsage()
+    {
+        if (!File.Exists(Config.AuthPath)) throw new Exception($"找不到 Codex 登录文件：{Config.AuthPath}");
+        using var authDoc = JsonDocument.Parse(await File.ReadAllTextAsync(Config.AuthPath));
+        var root = authDoc.RootElement;
+        var tokens = root.TryGetProperty("tokens", out var t) ? t : root;
+        var token = tokens.TryGetProperty("access_token", out var at) ? at.GetString() : null;
+        var account = tokens.TryGetProperty("account_id", out var aid) ? aid.GetString() : null;
+        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(account)) throw new Exception("auth.json 缺少 access_token/account_id，请运行 codex login");
+        var handler = new HttpClientHandler();
+        if (!string.IsNullOrWhiteSpace(Config.ProxyUrl)) handler.Proxy = new WebProxy(Config.ProxyUrl);
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(Math.Max(3000, Config.TimeoutMs)) };
+        using var req = new HttpRequestMessage(HttpMethod.Get, Config.Endpoint);
+        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        req.Headers.Add("ChatGPT-Account-Id", account);
+        req.Headers.Add("User-Agent", "codex-usage-tray-winforms/0.1.0");
+        var res = await client.SendAsync(req);
+        var text = await res.Content.ReadAsStringAsync();
+        if (!res.IsSuccessStatusCode) throw new Exception($"HTTP {(int)res.StatusCode}: {res.ReasonPhrase}");
+        using var doc = JsonDocument.Parse(text);
+        var rate = doc.RootElement.GetProperty("rate_limit");
+        return new UsageInfo
+        {
+            PlanType = doc.RootElement.TryGetProperty("plan_type", out var p) ? p.GetString() : null,
+            Primary = rate.TryGetProperty("primary_window", out var pw) ? ParseWindow(pw) : null,
+            Secondary = rate.TryGetProperty("secondary_window", out var sw) ? ParseWindow(sw) : null,
+        };
+    }
+    private static UsageWindow? ParseWindow(JsonElement e)
+    {
+        if (!e.TryGetProperty("used_percent", out var up)) return null;
+        double used = up.ValueKind == JsonValueKind.Number ? up.GetDouble() : double.Parse(up.GetString() ?? "0");
+        DateTimeOffset? reset = null;
+        if (e.TryGetProperty("reset_at", out var ra))
+        {
+            var val = ra.ValueKind == JsonValueKind.Number ? ra.GetDouble() : double.Parse(ra.GetString() ?? "0");
+            reset = val < 2_000_000_000 ? DateTimeOffset.FromUnixTimeSeconds((long)val) : DateTimeOffset.FromUnixTimeMilliseconds((long)val);
+        }
+        return new UsageWindow { UsedPercent = used, ResetAt = reset };
+    }
+    private static void MaybeNotify(UsageInfo usage)
+    {
+        if (!Config.NotificationsEnabled) return;
+        var vals = new[] { usage.Primary?.RemainingPercent, usage.Secondary?.RemainingPercent }.Where(v => v.HasValue).Select(v => v!.Value).ToArray();
+        if (vals.Length == 0 || vals.Min() > Config.NotifyThresholdPercent) return;
+        if ((DateTime.Now - Config.LastLowNotifyAt).TotalMinutes < Config.NotifyCooldownMinutes) return;
+        Config.LastLowNotifyAt = DateTime.Now; SaveConfig();
+        new NotifyIcon { Visible = false }.ShowBalloonTip(4000, "Codex 额度偏低", usage.Summary(), ToolTipIcon.Warning);
+    }
+
+    private static void StartCodexLogin()
+    {
+        Directory.CreateDirectory(AppDir);
+        var scriptPath = Path.Combine(AppDir, "codex-login.cmd");
+        var script = @"@echo off
+setlocal EnableExtensions
+cd /d %USERPROFILE%
+echo === Codex Usage Tray login helper ===
+echo.
+where codex >nul 2>nul
+if %errorlevel%==0 goto login
+
+echo Codex CLI not found.
+where npm >nul 2>nul
+if %errorlevel%==0 goto install_codex
+
+echo npm not found. Trying to install Node.js LTS with winget...
+where winget >nul 2>nul
+if not %errorlevel%==0 goto no_winget
+winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements
+echo.
+echo Refreshing PATH for this terminal...
+set ""PATH=%ProgramFiles%\nodejs;%APPDATA%\npm;%PATH%""
+where npm >nul 2>nul
+if not %errorlevel%==0 goto npm_still_missing
+
+:install_codex
+echo Installing/Updating Codex CLI...
+call npm install -g @openai/codex
+if not %errorlevel%==0 goto npm_failed
+set ""PATH=%ProgramFiles%\nodejs;%APPDATA%\npm;%PATH%""
+where codex >nul 2>nul
+if not %errorlevel%==0 goto codex_still_missing
+
+:login
+echo Starting codex login...
+call codex login
+echo.
+echo If login completed, you can close this window.
+pause
+exit /b 0
+
+:no_winget
+echo winget is not available on this Windows install.
+echo Please install Node.js LTS manually: https://nodejs.org/
+start https://nodejs.org/
+pause
+exit /b 1
+
+:npm_still_missing
+echo Node.js install finished or was attempted, but npm is still not on PATH.
+echo Close this window, reopen Codex login from the tray app, or reboot Windows.
+pause
+exit /b 1
+
+:npm_failed
+echo npm install failed. Check network/proxy and retry.
+pause
+exit /b 1
+
+:codex_still_missing
+echo Codex was installed, but codex.cmd is still not on PATH.
+echo Try closing this window and clicking Codex login again, or reboot Windows.
+echo Expected location: %APPDATA%\npm\codex.cmd
+if exist ""%APPDATA%\npm\codex.cmd"" (
+  echo Found codex.cmd at expected location. Starting it directly...
+  call ""%APPDATA%\npm\codex.cmd"" login
+  pause
+  exit /b 0
+)
+pause
+exit /b 1
+";
+        File.WriteAllText(scriptPath, script);
+        Process.Start(new ProcessStartInfo("cmd.exe", $"/c start \"Codex Login\" cmd.exe /k \"{scriptPath}\"") { UseShellExecute = false, CreateNoWindow = true });
+    }
+    private static Icon MakeIcon(string text, string level)
+    {
+        var color = level == "ok" ? Color.SeaGreen : level == "warn" ? Color.Goldenrod : level == "danger" ? Color.Firebrick : Color.DimGray;
+        using var bmp = new Bitmap(64,64);
+        using var g = Graphics.FromImage(bmp);
+        g.Clear(Color.Transparent);
+        using var b = new SolidBrush(color); g.FillRectangle(b, 0,0,64,64);
+        using var f = new Font("Segoe UI", text.Length > 2 ? 18 : 24, FontStyle.Bold);
+        using var tb = new SolidBrush(Color.White);
+        var sz = g.MeasureString(text, f);
+        g.DrawString(text, f, tb, (64-sz.Width)/2, (64-sz.Height)/2);
+        return Icon.FromHandle(bmp.GetHicon());
+    }
+}
+
+internal static class StringExt { public static string Truncate(this string s, int n) => s.Length <= n ? s : s[..n]; }
+
+internal sealed class FloatingForm : Form
+{
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
+    private const int WM_NCLBUTTONDOWN = 0xA1;
+    private const int HTCAPTION = 0x2;
+    private readonly Label main = new() { AutoSize=true, Left=14, Top=8, ForeColor=Color.White, BackColor=Color.Transparent, Font=new Font("Segoe UI", 11.5f, FontStyle.Bold), Cursor=Cursors.SizeAll };
+    private readonly Label sub = new() { AutoSize=true, Left=15, Top=32, ForeColor=Color.FromArgb(225,225,225), BackColor=Color.Transparent, Font=new Font("Segoe UI", 8.2f, FontStyle.Regular), Cursor=Cursors.SizeAll };
+    private string currentLevel = "unknown";
+
+    public FloatingForm()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        TopMost = true;
+        Width=238;
+        Height=58;
+        BackColor=Color.FromArgb(32,33,36);
+        Opacity=0.94;
+        Cursor=Cursors.SizeAll;
+        DoubleBuffered = true;
+        Padding = new Padding(12, 7, 12, 7);
+        Controls.Add(main); Controls.Add(sub);
+        var area = Screen.PrimaryScreen!.WorkingArea;
+        Left = area.Right - Width - 18;
+        Top = area.Bottom - Height - 18;
+        MouseDown += DragMouseDown;
+        main.MouseDown += DragMouseDown;
+        sub.MouseDown += DragMouseDown;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using var path = RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 14);
+        using var bg = new LinearGradientBrush(ClientRectangle, LevelColor(currentLevel, true), LevelColor(currentLevel, false), LinearGradientMode.Horizontal);
+        e.Graphics.FillPath(bg, path);
+        using var borderPen = new Pen(Color.FromArgb(70, Color.White), 1);
+        e.Graphics.DrawPath(borderPen, path);
+        base.OnPaint(e);
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        using var path = RoundedRect(new Rectangle(0, 0, Width, Height), 14);
+        Region = new Region(path);
+    }
+
+    private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
+    {
+        int d = radius * 2;
+        var path = new GraphicsPath();
+        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    private static Color LevelColor(string level, bool left) => level switch
+    {
+        "ok" => left ? Color.FromArgb(26, 112, 73) : Color.FromArgb(34, 54, 43),
+        "warn" => left ? Color.FromArgb(154, 109, 24) : Color.FromArgb(66, 50, 28),
+        "danger" => left ? Color.FromArgb(151, 47, 55) : Color.FromArgb(62, 34, 38),
+        _ => left ? Color.FromArgb(76, 82, 96) : Color.FromArgb(35, 38, 46),
+    };
+
+    private void DragMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        ReleaseCapture();
+        SendMessage(Handle, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    }
+
+    public void SetStatus(string m, string s, string level, bool ok)
+    {
+        currentLevel = level;
+        main.Text = m;
+        sub.Text = s;
+        using var g = CreateGraphics();
+        var mainW = TextRenderer.MeasureText(g, main.Text, main.Font).Width;
+        var subW = TextRenderer.MeasureText(g, sub.Text, sub.Font).Width;
+        var targetW = Math.Clamp(Math.Max(mainW, subW) + 32, 168, 260);
+        var targetH = string.IsNullOrWhiteSpace(s) ? 42 : 58;
+        var oldRight = Right;
+        var oldBottom = Bottom;
+        Width = targetW;
+        Height = targetH;
+        main.Left = 14; main.Top = string.IsNullOrWhiteSpace(s) ? 10 : 7;
+        sub.Left = 15; sub.Top = 32; sub.Visible = !string.IsNullOrWhiteSpace(s);
+        Left = oldRight - Width;
+        Top = oldBottom - Height;
+        Invalidate();
+    }
+}
+
+internal sealed class SettingsForm : Form
+{
+    private readonly TextBox refresh = new(), proxy = new(), auth = new(), endpoint = new(), timeout = new(), threshold = new(), cooldown = new(), status = new();
+    private readonly CheckBox floating = new() { Text="显示悬浮窗" }, autostart = new() { Text="开机自启动" }, notify = new() { Text="低额度通知" };
+    private readonly AppConfig cfg;
+    public SettingsForm(AppConfig c, Action<AppConfig> save, Action login)
+    {
+        cfg = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(c)) ?? new AppConfig();
+        Text="Codex Usage Tray 设置"; Width=560; Height=600;
+        int y=15;
+        Button loginBtn = new(){Text="Codex login", Left=15, Top=y, Width=110}; loginBtn.Click += (_,_)=>login(); Controls.Add(loginBtn); y+=42;
+        Add("刷新间隔秒", refresh, ref y, cfg.RefreshSeconds.ToString()); Add("代理", proxy, ref y, cfg.ProxyUrl); Add("auth.json", auth, ref y, cfg.AuthPath); Add("endpoint", endpoint, ref y, cfg.Endpoint); Add("超时ms", timeout, ref y, cfg.TimeoutMs.ToString());
+        floating.Left=15; floating.Top=y; floating.Checked=cfg.ShowFloatingWindow; Controls.Add(floating); autostart.Left=150; autostart.Top=y; autostart.Checked=cfg.AutoStart; Controls.Add(autostart); notify.Left=270; notify.Top=y; notify.Checked=cfg.NotificationsEnabled; Controls.Add(notify); y+=32;
+        Add("通知阈值%", threshold, ref y, cfg.NotifyThresholdPercent.ToString()); Add("通知冷却分钟", cooldown, ref y, cfg.NotifyCooldownMinutes.ToString());
+        Button btn=new(){Text="保存并刷新", Left=15, Top=y, Width=120}; btn.Click += (_,_) => { cfg.RefreshSeconds=int.Parse(refresh.Text); cfg.ProxyUrl=proxy.Text; cfg.AuthPath=auth.Text; cfg.Endpoint=endpoint.Text; cfg.TimeoutMs=int.Parse(timeout.Text); cfg.ShowFloatingWindow=floating.Checked; cfg.AutoStart=autostart.Checked; cfg.NotificationsEnabled=notify.Checked; cfg.NotifyThresholdPercent=int.Parse(threshold.Text); cfg.NotifyCooldownMinutes=int.Parse(cooldown.Text); save(cfg); }; Controls.Add(btn); y+=45;
+        status.Left=15; status.Top=y; status.Width=500; status.Height=120; status.Multiline=true; status.ReadOnly=true; Controls.Add(status);
+    }
+    private void Add(string label, TextBox box, ref int y, string value) { Controls.Add(new Label{Text=label, Left=15, Top=y+4, Width=95}); box.Left=120; box.Top=y; box.Width=390; box.Text=value; Controls.Add(box); y+=32; }
+    public void SetStatus(string s) { if (!IsDisposed) status.Text=s; }
+}

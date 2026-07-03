@@ -1,0 +1,36 @@
+# Build outputs
+bin/
+obj/
+publish-*/
+send/
+*.zip
+*.7z
+*.rar
+*.nupkg
+
+# Local SDK/cache
+.dotnet/
+dotnet-install.ps1
+.vs/
+
+# User/local files
+*.user
+*.suo
+*.log
+*.tmp
+*.cache
+
+# Sensitive auth/config files
+.codex/
+auth.json
+*auth*.json
+*.token
+*.secret
+.env
+.env.*
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
