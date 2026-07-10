@@ -75,6 +75,9 @@ internal sealed class UsageInfo
 
 internal static class Program
 {
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
     private static readonly string AppDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CodexUsageTrayWinForms");
     private static readonly string ConfigPath = Path.Combine(AppDir, "config.json");
     private static AppConfig Config = new();
@@ -84,7 +87,10 @@ internal static class Program
     private static SettingsForm? Settings;
     private static UsageInfo? LastUsage;
     private static string LastError = "启动中";
+    private static DateTimeOffset? LastSuccessAt;
+    private static int ConsecutiveFailures;
     private static bool IsRefreshing = false;
+    private static bool IsCheckingForUpdates = false;
 
     [STAThread]
     public static void Main()
@@ -128,8 +134,13 @@ internal static class Program
         menu.Items.Add(Config.ShowFloatingWindow ? "隐藏悬浮窗" : "显示悬浮窗", null, (_, _) => { Config.ShowFloatingWindow = !Config.ShowFloatingWindow; SaveConfig(); if (Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; } BuildMenu(); });
         menu.Items.Add("打开 Codex 登录", null, (_, _) => StartCodexLogin());
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(IsCheckingForUpdates ? "正在检查 GitHub 更新..." : $"检查 GitHub 更新（当前 v{GitHubUpdater.CurrentVersion}）", null, async (_, _) => await CheckForUpdates())
+            .Enabled = !IsCheckingForUpdates;
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => { Tray.Visible = false; Application.Exit(); });
+        var oldMenu = Tray.ContextMenuStrip;
         Tray.ContextMenuStrip = menu;
+        oldMenu?.Dispose();
     }
 
     private static void ShowFloating()
@@ -175,15 +186,16 @@ internal static class Program
             var usage = await FetchUsage();
             LastUsage = usage;
             LastError = "";
+            LastSuccessAt = DateTimeOffset.Now;
+            ConsecutiveFailures = 0;
             UpdateUi();
             MaybeNotify(usage);
         }
         catch (Exception ex)
         {
             LastError = NormalizeNetworkError(ex);
-            // If we already have a valid reading, keep showing it instead of flashing an SSL/proxy error.
-            if (LastUsage == null) UpdateUi();
-            else Settings?.SetStatus("最近一次刷新失败：" + LastError + "\r\n当前悬浮窗保留上一次成功结果。");
+            ConsecutiveFailures++;
+            UpdateUi();
         }
         finally
         {
@@ -200,12 +212,25 @@ internal static class Program
     }
     private static void UpdateUi()
     {
-        var level = LastUsage?.Level() ?? "danger";
+        var stale = LastUsage != null && ConsecutiveFailures > 0;
+        var level = stale ? "warn" : LastUsage?.Level() ?? "danger";
         var summary = LastUsage?.Summary() ?? "Codex error";
-        Tray.Icon = MakeIcon(LastUsage?.Primary != null ? Math.Round(LastUsage.Primary.RemainingPercent).ToString("0") : "?", level);
-        Tray.Text = LastUsage != null ? $"{summary}\n{LastUsage.NextResetText()}" : LastError.Truncate(60);
-        Floating?.SetStatus(summary, LastUsage?.NextResetText() ?? LastError, level, LastUsage != null);
-        Settings?.SetStatus(LastUsage != null ? $"{summary}\r\n{LastUsage.NextResetText()}" : LastError);
+        if (stale) summary += " · 数据已过期";
+        var detail = LastUsage?.NextResetText() ?? LastError;
+        if (stale)
+        {
+            var last = LastSuccessAt?.ToLocalTime().ToString("HH:mm:ss") ?? "未知";
+            detail = $"上次成功 {last}；刷新失败：{LastError}";
+        }
+        var iconText = stale ? "!" : LastUsage?.Primary != null
+            ? Math.Round(LastUsage.Primary.RemainingPercent).ToString("0")
+            : "?";
+        var oldIcon = Tray.Icon;
+        Tray.Icon = MakeIcon(iconText, level);
+        oldIcon?.Dispose();
+        Tray.Text = $"{summary}\n{detail}".Truncate(63);
+        Floating?.SetStatus(summary, detail, level, LastUsage != null && !stale);
+        Settings?.SetStatus($"{summary}\r\n{detail}");
         BuildMenu();
     }
 
@@ -218,15 +243,22 @@ internal static class Program
         var token = tokens.TryGetProperty("access_token", out var at) ? at.GetString() : null;
         var account = tokens.TryGetProperty("account_id", out var aid) ? aid.GetString() : null;
         if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(account)) throw new Exception("auth.json 缺少 access_token/account_id，请运行 codex login");
+        if (!Uri.TryCreate(Config.Endpoint, UriKind.Absolute, out var endpoint)
+            || endpoint.Scheme != Uri.UriSchemeHttps
+            || !string.Equals(endpoint.Host, "chatgpt.com", StringComparison.OrdinalIgnoreCase)
+            || endpoint.AbsolutePath != "/backend-api/wham/usage")
+            throw new Exception("Usage endpoint 必须是官方 chatgpt.com 地址，已阻止发送 OAuth token");
         var handler = new HttpClientHandler();
         if (!string.IsNullOrWhiteSpace(Config.ProxyUrl)) handler.Proxy = new WebProxy(Config.ProxyUrl);
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(Math.Max(3000, Config.TimeoutMs)) };
-        using var req = new HttpRequestMessage(HttpMethod.Get, Config.Endpoint);
+        using var req = new HttpRequestMessage(HttpMethod.Get, endpoint);
         req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
         req.Headers.Add("ChatGPT-Account-Id", account);
-        req.Headers.Add("User-Agent", "codex-usage-tray-winforms/0.1.0");
-        var res = await client.SendAsync(req);
+        req.Headers.Add("User-Agent", $"codex-usage-tray-winforms/{GitHubUpdater.CurrentVersion}");
+        using var res = await client.SendAsync(req);
         var text = await res.Content.ReadAsStringAsync();
+        if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            throw new Exception("Codex 登录已过期，请在托盘菜单点击“打开 Codex 登录”");
         if (!res.IsSuccessStatusCode) throw new Exception($"HTTP {(int)res.StatusCode}: {res.ReasonPhrase}");
         using var doc = JsonDocument.Parse(text);
         var rate = doc.RootElement.GetProperty("rate_limit");
@@ -256,7 +288,7 @@ internal static class Program
         if (vals.Length == 0 || vals.Min() > Config.NotifyThresholdPercent) return;
         if ((DateTime.Now - Config.LastLowNotifyAt).TotalMinutes < Config.NotifyCooldownMinutes) return;
         Config.LastLowNotifyAt = DateTime.Now; SaveConfig();
-        new NotifyIcon { Visible = false }.ShowBalloonTip(4000, "Codex 额度偏低", usage.Summary(), ToolTipIcon.Warning);
+        Tray.ShowBalloonTip(4000, "Codex 额度偏低", usage.Summary(), ToolTipIcon.Warning);
     }
 
     private static void StartCodexLogin()
@@ -335,6 +367,30 @@ exit /b 1
         File.WriteAllText(scriptPath, script);
         Process.Start(new ProcessStartInfo("cmd.exe", $"/c start \"Codex Login\" cmd.exe /k \"{scriptPath}\"") { UseShellExecute = false, CreateNoWindow = true });
     }
+
+    private static async Task CheckForUpdates()
+    {
+        if (IsCheckingForUpdates) return;
+        IsCheckingForUpdates = true;
+        BuildMenu();
+        try
+        {
+            var updatePrepared = await GitHubUpdater.CheckAndPrepareAsync(Config.ProxyUrl, Settings);
+            if (!updatePrepared) return;
+            Tray.Visible = false;
+            Application.Exit();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(Settings, $"检查或安装更新失败：\r\n{ex.Message}", "GitHub 更新", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            IsCheckingForUpdates = false;
+            if (Tray.Visible) BuildMenu();
+        }
+    }
+
     private static Icon MakeIcon(string text, string level)
     {
         var color = level == "ok" ? Color.SeaGreen : level == "warn" ? Color.Goldenrod : level == "danger" ? Color.Firebrick : Color.DimGray;
@@ -346,7 +402,16 @@ exit /b 1
         using var tb = new SolidBrush(Color.White);
         var sz = g.MeasureString(text, f);
         g.DrawString(text, f, tb, (64-sz.Width)/2, (64-sz.Height)/2);
-        return Icon.FromHandle(bmp.GetHicon());
+        var handle = bmp.GetHicon();
+        try
+        {
+            using var borrowed = Icon.FromHandle(handle);
+            return (Icon)borrowed.Clone();
+        }
+        finally
+        {
+            DestroyIcon(handle);
+        }
     }
 }
 
@@ -468,7 +533,19 @@ internal sealed class SettingsForm : Form
         Add("刷新间隔秒", refresh, ref y, cfg.RefreshSeconds.ToString()); Add("代理", proxy, ref y, cfg.ProxyUrl); Add("auth.json", auth, ref y, cfg.AuthPath); Add("endpoint", endpoint, ref y, cfg.Endpoint); Add("超时ms", timeout, ref y, cfg.TimeoutMs.ToString());
         floating.Left=15; floating.Top=y; floating.Checked=cfg.ShowFloatingWindow; Controls.Add(floating); autostart.Left=150; autostart.Top=y; autostart.Checked=cfg.AutoStart; Controls.Add(autostart); notify.Left=270; notify.Top=y; notify.Checked=cfg.NotificationsEnabled; Controls.Add(notify); y+=32;
         Add("通知阈值%", threshold, ref y, cfg.NotifyThresholdPercent.ToString()); Add("通知冷却分钟", cooldown, ref y, cfg.NotifyCooldownMinutes.ToString());
-        Button btn=new(){Text="保存并刷新", Left=15, Top=y, Width=120}; btn.Click += (_,_) => { cfg.RefreshSeconds=int.Parse(refresh.Text); cfg.ProxyUrl=proxy.Text; cfg.AuthPath=auth.Text; cfg.Endpoint=endpoint.Text; cfg.TimeoutMs=int.Parse(timeout.Text); cfg.ShowFloatingWindow=floating.Checked; cfg.AutoStart=autostart.Checked; cfg.NotificationsEnabled=notify.Checked; cfg.NotifyThresholdPercent=int.Parse(threshold.Text); cfg.NotifyCooldownMinutes=int.Parse(cooldown.Text); save(cfg); }; Controls.Add(btn); y+=45;
+        Button btn=new(){Text="保存并刷新", Left=15, Top=y, Width=120};
+        btn.Click += (_,_) => {
+            if (!int.TryParse(refresh.Text, out var refreshSeconds) || refreshSeconds is < 10 or > 3600
+                || !int.TryParse(timeout.Text, out var timeoutMs) || timeoutMs is < 3000 or > 120000
+                || !int.TryParse(threshold.Text, out var thresholdPercent) || thresholdPercent is < 1 or > 99
+                || !int.TryParse(cooldown.Text, out var cooldownMinutes) || cooldownMinutes is < 1 or > 10080)
+            {
+                MessageBox.Show("请检查数字范围：刷新 10-3600 秒、超时 3000-120000 ms、阈值 1-99%、冷却 1-10080 分钟。", "设置无效");
+                return;
+            }
+            cfg.RefreshSeconds=refreshSeconds; cfg.ProxyUrl=proxy.Text; cfg.AuthPath=auth.Text; cfg.Endpoint=endpoint.Text; cfg.TimeoutMs=timeoutMs; cfg.ShowFloatingWindow=floating.Checked; cfg.AutoStart=autostart.Checked; cfg.NotificationsEnabled=notify.Checked; cfg.NotifyThresholdPercent=thresholdPercent; cfg.NotifyCooldownMinutes=cooldownMinutes; save(cfg);
+        };
+        Controls.Add(btn); y+=45;
         status.Left=15; status.Top=y; status.Width=500; status.Height=120; status.Multiline=true; status.ReadOnly=true; Controls.Add(status);
     }
     private void Add(string label, TextBox box, ref int y, string value) { Controls.Add(new Label{Text=label, Left=15, Top=y+4, Width=95}); box.Left=120; box.Top=y; box.Width=390; box.Text=value; Controls.Add(box); y+=32; }

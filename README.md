@@ -19,6 +19,10 @@ This is a small WinForms app, intended as a portable alternative to an Electron 
   - runs `codex login` when Codex CLI exists
   - installs/updates `@openai/codex` via npm when needed
   - can install Node.js LTS via winget when npm is missing
+- Manual GitHub Release updater
+  - use the tray menu item `检查 GitHub 更新`
+  - verifies the release asset SHA-256 digest when GitHub provides one
+  - replaces the executable only after the app exits and keeps the previous EXE as a rollback backup
 
 ## Download / Run
 
