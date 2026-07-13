@@ -19,6 +19,8 @@ dotnet-install.ps1
 *.log
 *.tmp
 *.cache
+*.bak-*
+*.new
 
 # Sensitive auth/config files
 .codex/

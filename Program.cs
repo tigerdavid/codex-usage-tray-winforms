@@ -30,6 +30,7 @@ internal sealed class AppConfig
 
 internal sealed class UsageWindow
 {
+    public string Label { get; init; } = "?";
     public double UsedPercent { get; init; }
     public double RemainingPercent => Math.Clamp(100.0 - UsedPercent, 0, 100);
     public DateTimeOffset? ResetAt { get; init; }
@@ -40,19 +41,28 @@ internal sealed class UsageInfo
     public string? PlanType { get; init; }
     public UsageWindow? Primary { get; init; }
     public UsageWindow? Secondary { get; init; }
+    public UsageWindow? DisplayPrimary => IsActiveQuotaWindow(Primary) ? Primary : null;
+    public UsageWindow? DisplaySecondary => IsActiveQuotaWindow(Secondary) ? Secondary : null;
+    private static bool IsActiveQuotaWindow(UsageWindow? window)
+    {
+        // OpenAI may leave a primary_window placeholder in the response even when
+        // the 5-hour quota is not currently enforced. Treat quota windows without
+        // a future reset time as inactive so the tray does not show misleading 5H data.
+        return window?.ResetAt is DateTimeOffset resetAt && resetAt > DateTimeOffset.Now;
+    }
     public string Summary()
     {
         var parts = new System.Collections.Generic.List<string>();
-        if (Primary != null) parts.Add($"5H {Primary.RemainingPercent:0}%");
-        if (Secondary != null) parts.Add($"W {Secondary.RemainingPercent:0}%");
+        if (DisplayPrimary != null) parts.Add($"{DisplayPrimary.Label} {DisplayPrimary.RemainingPercent:0}%");
+        if (DisplaySecondary != null) parts.Add($"{DisplaySecondary.Label} {DisplaySecondary.RemainingPercent:0}%");
         return parts.Count == 0 ? "Codex ?" : string.Join(" | ", parts);
     }
     public string NextResetText()
     {
         var now = DateTimeOffset.Now;
         var items = new System.Collections.Generic.List<(string Name, DateTimeOffset Time)>();
-        if (Primary?.ResetAt is DateTimeOffset p && p > now) items.Add(("5H", p));
-        if (Secondary?.ResetAt is DateTimeOffset s && s > now) items.Add(("W", s));
+        if (DisplayPrimary?.ResetAt is DateTimeOffset p && p > now) items.Add((DisplayPrimary.Label, p));
+        if (DisplaySecondary?.ResetAt is DateTimeOffset s && s > now) items.Add((DisplaySecondary.Label, s));
         if (items.Count == 0) return "";
         items.Sort((a,b) => a.Time.CompareTo(b.Time));
         var diff = items[0].Time - now;
@@ -65,8 +75,8 @@ internal sealed class UsageInfo
     public string Level()
     {
         var vals = new System.Collections.Generic.List<double>();
-        if (Primary != null) vals.Add(Primary.RemainingPercent);
-        if (Secondary != null) vals.Add(Secondary.RemainingPercent);
+        if (DisplayPrimary != null) vals.Add(DisplayPrimary.RemainingPercent);
+        if (DisplaySecondary != null) vals.Add(DisplaySecondary.RemainingPercent);
         if (vals.Count == 0) return "unknown";
         var min = vals.Min();
         return min <= 5 ? "danger" : min <= 20 ? "warn" : "ok";
@@ -222,8 +232,9 @@ internal static class Program
             var last = LastSuccessAt?.ToLocalTime().ToString("HH:mm:ss") ?? "未知";
             detail = $"上次成功 {last}；刷新失败：{LastError}";
         }
-        var iconText = stale ? "!" : LastUsage?.Primary != null
-            ? Math.Round(LastUsage.Primary.RemainingPercent).ToString("0")
+        var displayWindow = LastUsage?.DisplayPrimary ?? LastUsage?.DisplaySecondary;
+        var iconText = stale ? "!" : displayWindow != null
+            ? Math.Round(displayWindow.RemainingPercent).ToString("0")
             : "?";
         var oldIcon = Tray.Icon;
         Tray.Icon = MakeIcon(iconText, level);
@@ -261,30 +272,53 @@ internal static class Program
             throw new Exception("Codex 登录已过期，请在托盘菜单点击“打开 Codex 登录”");
         if (!res.IsSuccessStatusCode) throw new Exception($"HTTP {(int)res.StatusCode}: {res.ReasonPhrase}");
         using var doc = JsonDocument.Parse(text);
-        var rate = doc.RootElement.GetProperty("rate_limit");
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            throw new Exception($"Codex usage 响应格式变化：顶层是 {doc.RootElement.ValueKind}，不是 Object");
+        if (!doc.RootElement.TryGetProperty("rate_limit", out var rate) || rate.ValueKind != JsonValueKind.Object)
+            throw new Exception("Codex usage 响应格式变化：缺少 rate_limit 对象");
         return new UsageInfo
         {
             PlanType = doc.RootElement.TryGetProperty("plan_type", out var p) ? p.GetString() : null,
-            Primary = rate.TryGetProperty("primary_window", out var pw) ? ParseWindow(pw) : null,
-            Secondary = rate.TryGetProperty("secondary_window", out var sw) ? ParseWindow(sw) : null,
+            Primary = rate.TryGetProperty("primary_window", out var pw) ? ParseWindow(pw, "5H") : null,
+            Secondary = rate.TryGetProperty("secondary_window", out var sw) ? ParseWindow(sw, "W") : null,
         };
     }
-    private static UsageWindow? ParseWindow(JsonElement e)
+    private static UsageWindow? ParseWindow(JsonElement e, string fallbackLabel)
     {
+        if (e.ValueKind != JsonValueKind.Object) return null;
         if (!e.TryGetProperty("used_percent", out var up)) return null;
         double used = up.ValueKind == JsonValueKind.Number ? up.GetDouble() : double.Parse(up.GetString() ?? "0");
         DateTimeOffset? reset = null;
+        double? windowSeconds = null;
+        if (e.TryGetProperty("limit_window_seconds", out var lws))
+            windowSeconds = lws.ValueKind == JsonValueKind.Number ? lws.GetDouble() : double.Parse(lws.GetString() ?? "0");
         if (e.TryGetProperty("reset_at", out var ra))
         {
             var val = ra.ValueKind == JsonValueKind.Number ? ra.GetDouble() : double.Parse(ra.GetString() ?? "0");
             reset = val < 2_000_000_000 ? DateTimeOffset.FromUnixTimeSeconds((long)val) : DateTimeOffset.FromUnixTimeMilliseconds((long)val);
         }
-        return new UsageWindow { UsedPercent = used, ResetAt = reset };
+        var label = WindowLabel(fallbackLabel, windowSeconds, reset);
+        return new UsageWindow { Label = label, UsedPercent = used, ResetAt = reset };
+    }
+    private static string WindowLabel(string fallbackLabel, double? windowSeconds, DateTimeOffset? reset)
+    {
+        if (windowSeconds is double seconds && seconds > 0)
+        {
+            if (seconds >= 24 * 60 * 60) return "W";
+            if (seconds <= 6 * 60 * 60) return "5H";
+        }
+        if (reset is DateTimeOffset resetAt)
+        {
+            var hours = (resetAt - DateTimeOffset.Now).TotalHours;
+            if (hours >= 24) return "W";
+            if (hours > 0 && hours <= 6) return "5H";
+        }
+        return fallbackLabel;
     }
     private static void MaybeNotify(UsageInfo usage)
     {
         if (!Config.NotificationsEnabled) return;
-        var vals = new[] { usage.Primary?.RemainingPercent, usage.Secondary?.RemainingPercent }.Where(v => v.HasValue).Select(v => v!.Value).ToArray();
+        var vals = new[] { usage.DisplayPrimary?.RemainingPercent, usage.DisplaySecondary?.RemainingPercent }.Where(v => v.HasValue).Select(v => v!.Value).ToArray();
         if (vals.Length == 0 || vals.Min() > Config.NotifyThresholdPercent) return;
         if ((DateTime.Now - Config.LastLowNotifyAt).TotalMinutes < Config.NotifyCooldownMinutes) return;
         Config.LastLowNotifyAt = DateTime.Now; SaveConfig();
@@ -328,10 +362,16 @@ if not %errorlevel%==0 goto codex_still_missing
 :login
 echo Starting codex login...
 call codex login
+if not %errorlevel%==0 goto login_failed
 echo.
-echo If login completed, you can close this window.
-pause
+echo Codex login completed. Closing this window...
 exit /b 0
+
+:login_failed
+echo.
+echo Codex login failed or was cancelled. Press any key to close this window.
+pause
+exit /b 1
 
 :no_winget
 echo winget is not available on this Windows install.
@@ -358,14 +398,16 @@ echo Expected location: %APPDATA%\npm\codex.cmd
 if exist ""%APPDATA%\npm\codex.cmd"" (
   echo Found codex.cmd at expected location. Starting it directly...
   call ""%APPDATA%\npm\codex.cmd"" login
-  pause
+  if not %errorlevel%==0 goto login_failed
+  echo.
+  echo Codex login completed. Closing this window...
   exit /b 0
 )
 pause
 exit /b 1
 ";
         File.WriteAllText(scriptPath, script);
-        Process.Start(new ProcessStartInfo("cmd.exe", $"/c start \"Codex Login\" cmd.exe /k \"{scriptPath}\"") { UseShellExecute = false, CreateNoWindow = true });
+        Process.Start(new ProcessStartInfo("cmd.exe", $"/c start \"Codex Login\" cmd.exe /c \"{scriptPath}\"") { UseShellExecute = false, CreateNoWindow = true });
     }
 
     private static async Task CheckForUpdates()
@@ -500,8 +542,8 @@ internal sealed class FloatingForm : Form
     public void SetStatus(string m, string s, string level, bool ok)
     {
         currentLevel = level;
-        main.Text = m;
-        sub.Text = s;
+        main.Text = m.Truncate(28);
+        sub.Text = s.Truncate(72);
         using var g = CreateGraphics();
         var mainW = TextRenderer.MeasureText(g, main.Text, main.Font).Width;
         var subW = TextRenderer.MeasureText(g, sub.Text, sub.Font).Width;
