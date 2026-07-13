@@ -12,6 +12,7 @@ internal static class GitHubUpdater
 {
     private const string Repository = "tigerdavid/codex-usage-tray-winforms";
     private const string ReleaseApi = "https://api.github.com/repos/" + Repository + "/releases/latest";
+    private const string ReleasePage = "https://github.com/" + Repository + "/releases/latest";
     private const string AssetName = "CodexUsageTray-WinForms-light.zip";
     private const long MaxDownloadBytes = 50 * 1024 * 1024;
 
@@ -27,7 +28,25 @@ internal static class GitHubUpdater
         request.Headers.Add("User-Agent", $"codex-usage-tray-winforms/{CurrentVersion}");
 
         using var response = await client.SendAsync(request);
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+        {
+            var errorBody = await response.Content.ReadAsStringAsync();
+            if (response.StatusCode == HttpStatusCode.Forbidden &&
+                (errorBody.Contains("rate limit", StringComparison.OrdinalIgnoreCase) ||
+                 response.ReasonPhrase?.Contains("rate limit", StringComparison.OrdinalIgnoreCase) == true))
+            {
+                var rateLimitAnswer = MessageBox.Show(
+                    owner,
+                    "GitHub API 临时限流，程序无法自动检查更新。\r\n\r\n可以稍后重试，或现在打开 GitHub Release 页面手动下载最新版。\r\n\r\n是否打开下载页面？",
+                    "GitHub 更新",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (rateLimitAnswer == DialogResult.Yes)
+                    Process.Start(new ProcessStartInfo(ReleasePage) { UseShellExecute = true });
+                return false;
+            }
+            response.EnsureSuccessStatusCode();
+        }
         await using var responseStream = await response.Content.ReadAsStreamAsync();
         using var release = await JsonDocument.ParseAsync(responseStream);
 
@@ -41,16 +60,27 @@ internal static class GitHubUpdater
             return false;
         }
 
-        string? downloadUrl = null;
-        string? expectedDigest = null;
+        JsonElement? selectedAsset = null;
         foreach (var asset in root.GetProperty("assets").EnumerateArray())
         {
-            if (!string.Equals(asset.GetProperty("name").GetString(), AssetName, StringComparison.Ordinal)) continue;
-            downloadUrl = asset.GetProperty("browser_download_url").GetString();
-            if (asset.TryGetProperty("digest", out var digestElement)) expectedDigest = digestElement.GetString();
-            break;
+            var name = asset.GetProperty("name").GetString() ?? "";
+            if (string.Equals(name, AssetName, StringComparison.Ordinal))
+            {
+                selectedAsset = asset;
+                break;
+            }
+            if (selectedAsset is null &&
+                name.StartsWith("CodexUsageTray-WinForms", StringComparison.OrdinalIgnoreCase) &&
+                name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                selectedAsset = asset;
+            }
         }
-        if (downloadUrl is null) throw new InvalidDataException($"Release {tag} 中找不到 {AssetName}");
+        if (selectedAsset is null) throw new InvalidDataException($"Release {tag} 中找不到 CodexUsageTray-WinForms 更新包");
+        var downloadUrl = selectedAsset.Value.GetProperty("browser_download_url").GetString();
+        string? expectedDigest = null;
+        if (selectedAsset.Value.TryGetProperty("digest", out var digestElement)) expectedDigest = digestElement.GetString();
+        if (downloadUrl is null) throw new InvalidDataException($"Release {tag} 的更新包缺少下载地址");
         if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var assetUri)
             || assetUri.Scheme != Uri.UriSchemeHttps
             || !string.Equals(assetUri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
