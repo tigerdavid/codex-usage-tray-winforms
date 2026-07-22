@@ -469,26 +469,27 @@ internal sealed class FloatingForm : Form
 
     private const int WM_NCLBUTTONDOWN = 0xA1;
     private const int HTCAPTION = 0x2;
-    private readonly Label main = new() { AutoSize=true, Left=14, Top=8, ForeColor=Color.White, BackColor=Color.Transparent, Font=new Font("Segoe UI", 11.5f, FontStyle.Bold), Cursor=Cursors.SizeAll };
-    private readonly Label sub = new() { AutoSize=true, Left=15, Top=32, ForeColor=Color.FromArgb(225,225,225), BackColor=Color.Transparent, Font=new Font("Segoe UI", 8.2f, FontStyle.Regular), Cursor=Cursors.SizeAll };
+    private const TextFormatFlags MeasureFlags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+    private readonly Label main = new() { AutoSize=false, ForeColor=Color.White, BackColor=Color.Transparent, Font=new Font("Segoe UI", 11.5f, FontStyle.Bold), Cursor=Cursors.SizeAll, UseMnemonic=false };
+    private readonly Label sub = new() { AutoSize=false, ForeColor=Color.FromArgb(225,225,225), BackColor=Color.Transparent, Font=new Font("Segoe UI", 8.2f, FontStyle.Regular), Cursor=Cursors.SizeAll, UseMnemonic=false };
     private string currentLevel = "unknown";
 
     public FloatingForm()
     {
+        AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
-        Width=238;
-        Height=58;
         BackColor=Color.FromArgb(32,33,36);
         Opacity=0.94;
         Cursor=Cursors.SizeAll;
         DoubleBuffered = true;
-        Padding = new Padding(12, 7, 12, 7);
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         Controls.Add(main); Controls.Add(sub);
-        var area = Screen.PrimaryScreen!.WorkingArea;
-        Left = area.Right - Width - 18;
-        Top = area.Bottom - Height - 18;
+        ClientSize = new Size(ScalePx(238), ScalePx(58));
+        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+        Left = area.Right - Width - ScalePx(18);
+        Top = area.Bottom - Height - ScalePx(18);
         MouseDown += DragMouseDown;
         main.MouseDown += DragMouseDown;
         sub.MouseDown += DragMouseDown;
@@ -497,7 +498,9 @@ internal sealed class FloatingForm : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using var path = RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 14);
+        e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
+        var paintRect = new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+        using var path = RoundedRect(paintRect, ScalePx(14));
         using var bg = new LinearGradientBrush(ClientRectangle, LevelColor(currentLevel, true), LevelColor(currentLevel, false), LinearGradientMode.Horizontal);
         e.Graphics.FillPath(bg, path);
         using var borderPen = new Pen(Color.FromArgb(70, Color.White), 1);
@@ -508,13 +511,28 @@ internal sealed class FloatingForm : Form
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        using var path = RoundedRect(new Rectangle(0, 0, Width, Height), 14);
+        UpdateRoundedRegion();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        LayoutStatus(keepBottomRight: true);
+    }
+
+    private void UpdateRoundedRegion()
+    {
+        if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+        using var path = RoundedRect(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height), ScalePx(14));
+        Region?.Dispose();
         Region = new Region(path);
     }
 
+    private int ScalePx(int value) => Math.Max(1, (int)Math.Round(value * DeviceDpi / 96.0));
+
     private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
     {
-        int d = radius * 2;
+        int d = Math.Max(2, radius * 2);
         var path = new GraphicsPath();
         path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
         path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
@@ -542,21 +560,40 @@ internal sealed class FloatingForm : Form
     public void SetStatus(string m, string s, string level, bool ok)
     {
         currentLevel = level;
-        main.Text = m.Truncate(28);
-        sub.Text = s.Truncate(72);
-        using var g = CreateGraphics();
-        var mainW = TextRenderer.MeasureText(g, main.Text, main.Font).Width;
-        var subW = TextRenderer.MeasureText(g, sub.Text, sub.Font).Width;
-        var targetW = Math.Clamp(Math.Max(mainW, subW) + 32, 168, 260);
-        var targetH = string.IsNullOrWhiteSpace(s) ? 42 : 58;
+        main.Text = m.Truncate(32);
+        sub.Text = s.Truncate(80);
+        LayoutStatus(keepBottomRight: true);
+    }
+
+    private void LayoutStatus(bool keepBottomRight)
+    {
         var oldRight = Right;
         var oldBottom = Bottom;
-        Width = targetW;
-        Height = targetH;
-        main.Left = 14; main.Top = string.IsNullOrWhiteSpace(s) ? 10 : 7;
-        sub.Left = 15; sub.Top = 32; sub.Visible = !string.IsNullOrWhiteSpace(s);
-        Left = oldRight - Width;
-        Top = oldBottom - Height;
+        var hasSub = !string.IsNullOrWhiteSpace(sub.Text);
+        sub.Visible = hasSub;
+
+        var padX = ScalePx(15);
+        var padTop = ScalePx(7);
+        var padBottom = ScalePx(8);
+        var gap = hasSub ? ScalePx(6) : 0;
+        var mainSize = TextRenderer.MeasureText(main.Text, main.Font, new Size(int.MaxValue, int.MaxValue), MeasureFlags);
+        var subSize = hasSub ? TextRenderer.MeasureText(sub.Text, sub.Font, new Size(int.MaxValue, int.MaxValue), MeasureFlags) : Size.Empty;
+        var minW = ScalePx(168);
+        var maxW = Math.Max(minW, Screen.FromControl(this).WorkingArea.Width - ScalePx(36));
+        var targetW = Math.Clamp(Math.Max(mainSize.Width, subSize.Width) + padX * 2 + ScalePx(4), minW, maxW);
+        var targetH = Math.Max(ScalePx(hasSub ? 58 : 42), padTop + mainSize.Height + gap + (hasSub ? subSize.Height : 0) + padBottom);
+
+        ClientSize = new Size(targetW, targetH);
+        var contentW = Math.Max(1, targetW - padX * 2);
+        main.SetBounds(padX, hasSub ? padTop : Math.Max(padTop, (targetH - mainSize.Height) / 2), contentW, mainSize.Height + ScalePx(2));
+        sub.SetBounds(padX, main.Bottom + gap, contentW, subSize.Height + ScalePx(2));
+
+        if (keepBottomRight)
+        {
+            Left = oldRight - Width;
+            Top = oldBottom - Height;
+        }
+        UpdateRoundedRegion();
         Invalidate();
     }
 }
