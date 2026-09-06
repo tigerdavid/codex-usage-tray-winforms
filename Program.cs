@@ -109,6 +109,7 @@ internal static class Program
     {
         if (Settings is { IsDisposed: false }) { Settings.Activate(); return; }
         Settings = new SettingsForm(Config, SaveSettingsFromDialog, StartCodexLogin);
+        Settings.FormClosed += (_, _) => Settings = null;
         Settings.Show();
     }
     private static void SaveSettingsFromDialog(AppConfig cfg)
@@ -331,16 +332,17 @@ exit /b 1
         if (IsCheckingForUpdates) return;
         IsCheckingForUpdates = true;
         BuildMenu();
+        var owner = Settings is { IsDisposed: false } ? Settings : null;
         try
         {
-            var updatePrepared = await GitHubUpdater.CheckAndPrepareAsync(Config.ProxyUrl, Settings);
+            var updatePrepared = await GitHubUpdater.CheckAndPrepareAsync(Config.ProxyUrl, owner);
             if (!updatePrepared) return;
             Tray.Visible = false;
             Application.Exit();
         }
         catch (Exception ex)
         {
-            MessageBox.Show(Settings, $"检查或安装更新失败：\r\n{ex.Message}", "GitHub 更新", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(owner, $"检查或安装更新失败：\r\n{ex.Message}", "GitHub 更新", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
         {
