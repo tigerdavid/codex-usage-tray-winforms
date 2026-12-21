@@ -15,6 +15,8 @@ namespace CodexUsageTray;
 
 internal sealed class AppConfig
 {
+    public bool GeminiEnabled { get; set; } = true;
+    public DateTime LastGeminiNotifyAt { get; set; }
     public int RefreshSeconds { get; set; } = 60;
     public string ProxyUrl { get; set; } = "http://127.0.0.1:7897";
     public string AuthPath { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "auth.json");
@@ -44,6 +46,13 @@ internal static class Program
     private static string LastError = "启动中";
     private static DateTimeOffset? LastSuccessAt;
     private static int ConsecutiveFailures;
+    static GeminiQuota? Gemini;
+    static string GeminiError = "查询中";
+    static DateTimeOffset? GeminiSuccess;
+    static bool GeminiBusy, LoggingIn;
+    static int Generation;
+    static string GeminiLine => !Config.GeminiEnabled ? "" : Gemini == null ? "Gemini   " + GeminiError : Gemini.Summary + (GeminiError == "" ? "" : " · 已过期");
+    static string GeminiDetail => !Config.GeminiEnabled ? "" : Gemini == null ? "" : GeminiError != "" ? $"上次成功 {GeminiSuccess:HH:mm:ss} · {GeminiError}" : Gemini.Detail + $" · 更新 {GeminiSuccess:HH:mm:ss}";
     private static bool IsRefreshing = false;
     private static bool IsCheckingForUpdates = false;
 
@@ -83,10 +92,27 @@ internal static class Program
     {
         var menu = new ContextMenuStrip();
         menu.Items.Add(new ToolStripMenuItem(LastUsage?.Summary() ?? $"状态: {LastError}") { Enabled = false });
+        if (Config.GeminiEnabled) {
+            menu.Items.Add(new ToolStripMenuItem(GeminiLine) { Enabled=false });
+            if (GeminiDetail.Length > 0) menu.Items.Add(new ToolStripMenuItem(GeminiDetail) { Enabled=false });
+        }
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("立即刷新", null, async (_, _) => await RefreshUsage());
         menu.Items.Add("设置...", null, (_, _) => ShowSettings());
         menu.Items.Add(Config.ShowFloatingWindow ? "隐藏悬浮窗" : "显示悬浮窗", null, (_, _) => { Config.ShowFloatingWindow = !Config.ShowFloatingWindow; SaveConfig(); if (Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; } BuildMenu(); });
+        menu.Items.Add(Config.GeminiEnabled ? "关闭 Gemini 监测" : "开启 Gemini 监测", null, (_,_) => {
+            Config.GeminiEnabled = !Config.GeminiEnabled; Generation++; Gemini = null; GeminiError = "查询中";
+            SaveConfig(); UpdateUi(); _ = RefreshGemini();
+        });
+        menu.Items.Add("Gemini OAuth 登录", null, async (_,_) => {
+            if (LoggingIn || GeminiBusy) { MessageBox.Show("正在请求，请稍后再试"); return; }
+            LoggingIn = true; Generation++; Gemini = null; GeminiError = "等待浏览器登录"; UpdateUi();
+            try {
+                await GoogleQuota.Login(Config.ProxyUrl);
+                if (!Config.GeminiEnabled) { Config.GeminiEnabled=true; SaveConfig(); }
+            } catch (GoogleError e) { MessageBox.Show(e.Message,"Gemini"); } catch (OperationCanceledException) { MessageBox.Show("登录已取消或超时"); } catch { MessageBox.Show("登录失败，请检查桌面客户端 JSON、网络和授权状态。", "Gemini"); }
+            finally { LoggingIn=false; GeminiError="查询中"; UpdateUi(); _ = RefreshGemini(); }
+        });
         menu.Items.Add("打开 Codex 登录", null, (_, _) => StartCodexLogin());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(IsCheckingForUpdates ? "正在检查 GitHub 更新..." : $"检查 GitHub 更新（当前 v{GitHubUpdater.CurrentVersion}）", null, async (_, _) => await CheckForUpdates())
@@ -110,10 +136,12 @@ internal static class Program
         if (Settings is { IsDisposed: false }) { Settings.Activate(); return; }
         Settings = new SettingsForm(Config, SaveSettingsFromDialog, StartCodexLogin);
         Settings.FormClosed += (_, _) => Settings = null;
-        Settings.Show();
+        Settings.Show(); UpdateUi();
     }
     private static void SaveSettingsFromDialog(AppConfig cfg)
     {
+        cfg.LastGeminiNotifyAt=Config.LastGeminiNotifyAt; cfg.GeminiEnabled=Config.GeminiEnabled;
+        cfg.LastLowNotifyAt=Config.LastLowNotifyAt; Generation++;
         Config = cfg;
         Config.RefreshSeconds = Math.Max(10, Config.RefreshSeconds);
         Timer.Interval = Config.RefreshSeconds * 1000;
@@ -133,8 +161,34 @@ internal static class Program
         } catch { }
     }
 
+    static async Task RefreshGemini()
+    {
+        if (!Config.GeminiEnabled || GeminiBusy || LoggingIn) return;
+        GeminiBusy = true;
+        int generation = Generation;
+        try {
+            var reading = await GoogleQuota.Fetch(Config.ProxyUrl,Config.TimeoutMs);
+            if (generation != Generation) return;
+            Gemini = reading; GeminiSuccess = DateTimeOffset.Now; GeminiError = "";
+            if (Config.NotificationsEnabled && reading.Low(Config.NotifyThresholdPercent) &&
+                (DateTime.Now-Config.LastGeminiNotifyAt).TotalMinutes >= Config.NotifyCooldownMinutes) {
+                Config.LastGeminiNotifyAt=DateTime.Now;
+                try { SaveConfig(); Tray.ShowBalloonTip(4000,"Gemini 额度偏低",reading.Summary,ToolTipIcon.Warning); } catch { }
+            }
+        } catch (Exception e) {
+            if (generation == Generation) GeminiError = e switch {
+                OperationCanceledException => "查询超时", GoogleError g => g.Message,
+                InvalidDataException or JsonException or KeyNotFoundException => "未返回有效额度",
+                _ => "检查网络或右键登录" };
+        } finally {
+            GeminiBusy = false;
+            if (generation != Generation) _ = RefreshGemini(); else UpdateUi();
+        }
+    }
+
     private static async Task RefreshUsage()
     {
+        _ = RefreshGemini();
         if (IsRefreshing) return;
         IsRefreshing = true;
         try
@@ -185,9 +239,10 @@ internal static class Program
         var oldIcon = Tray.Icon;
         Tray.Icon = MakeIcon(iconText, level);
         oldIcon?.Dispose();
-        Tray.Text = $"{summary}\n{detail}".Truncate(63);
-        Floating?.SetStatus(summary, detail, level, LastUsage != null && !stale);
-        Settings?.SetStatus($"{summary}\r\n{detail}");
+        Tray.Text = (Config.GeminiEnabled ? $"{GeminiLine}\n{summary}" : $"{summary}\n{detail}").Truncate(63);
+        if (Config.GeminiEnabled && GeminiError == "" && Gemini?.Low(Config.NotifyThresholdPercent) == true && level == "ok") level = "warn";
+        Floating?.SetStatus(summary, detail, level, GeminiLine, GeminiDetail);
+        Settings?.SetStatus($"{GeminiLine}\r\n{GeminiDetail}\r\n{summary}\r\n{detail}");
         BuildMenu();
     }
 
@@ -390,6 +445,8 @@ internal sealed class FloatingForm : Form
     private const TextFormatFlags MeasureFlags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
     private readonly Label main = new() { AutoSize=false, ForeColor=Color.White, BackColor=Color.Transparent, Font=new Font("Segoe UI", 11.5f, FontStyle.Bold), Cursor=Cursors.SizeAll, UseMnemonic=false };
     private readonly Label sub = new() { AutoSize=false, ForeColor=Color.FromArgb(225,225,225), BackColor=Color.Transparent, Font=new Font("Segoe UI", 8.2f, FontStyle.Regular), Cursor=Cursors.SizeAll, UseMnemonic=false };
+    readonly Label gem = new() { ForeColor=Color.White, BackColor=Color.Transparent, UseMnemonic=false };
+    readonly Label hint = new() { ForeColor=Color.Gainsboro, BackColor=Color.Transparent, UseMnemonic=false };
     private string currentLevel = "unknown";
 
     public FloatingForm()
@@ -404,6 +461,8 @@ internal sealed class FloatingForm : Form
         DoubleBuffered = true;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         Controls.Add(main); Controls.Add(sub);
+        gem.Font=main.Font; hint.Font=sub.Font;
+        foreach (var row in new[]{gem,hint}) { Controls.Add(row); row.MouseDown+=DragMouseDown; row.Cursor=Cursors.SizeAll; }
         ClientSize = new Size(ScalePx(238), ScalePx(58));
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
         Left = area.Right - Width - ScalePx(18);
@@ -475,9 +534,10 @@ internal sealed class FloatingForm : Form
         SendMessage(Handle, WM_NCLBUTTONDOWN, HTCAPTION, 0);
     }
 
-    public void SetStatus(string m, string s, string level, bool ok)
+    public void SetStatus(string m, string s, string level, string quota, string reset)
     {
         currentLevel = level;
+        gem.Text=quota; hint.Text=reset;
         main.Text = m.Truncate(32);
         sub.Text = s.Truncate(80);
         LayoutStatus(keepBottomRight: true);
@@ -501,9 +561,19 @@ internal sealed class FloatingForm : Form
         var targetW = Math.Clamp(Math.Max(mainSize.Width, subSize.Width) + padX * 2 + ScalePx(4), minW, maxW);
         var targetH = Math.Max(ScalePx(hasSub ? 58 : 42), padTop + mainSize.Height + gap + (hasSub ? subSize.Height : 0) + padBottom);
 
+        var firstH=targetH;
+        foreach (var row in new[]{gem,hint}) {
+            row.Visible=row.Text.Length!=0;
+            if (row.Text.Length==0) continue;
+            var sz=TextRenderer.MeasureText(row.Text,row.Font,new Size(int.MaxValue,int.MaxValue),MeasureFlags);
+            targetW=Math.Clamp(Math.Max(targetW,sz.Width+padX*2+ScalePx(8)),minW,maxW);
+            row.Top=targetH; row.Height=sz.Height+ScalePx(4); targetH+=row.Height;
+        }
+        if (gem.Text.Length>0) targetH+=padBottom;
         ClientSize = new Size(targetW, targetH);
         var contentW = Math.Max(1, targetW - padX * 2);
-        main.SetBounds(padX, hasSub ? padTop : Math.Max(padTop, (targetH - mainSize.Height) / 2), contentW, mainSize.Height + ScalePx(2));
+        foreach(var row in new[]{gem,hint}) { row.Left=padX; row.Width=contentW; }
+        main.SetBounds(padX, hasSub ? padTop : Math.Max(padTop, (firstH - mainSize.Height) / 2), contentW, mainSize.Height + ScalePx(2));
         sub.SetBounds(padX, main.Bottom + gap, contentW, subSize.Height + ScalePx(2));
 
         if (keepBottomRight)

@@ -4,6 +4,12 @@ A lightweight Windows tray app for monitoring Codex / ChatGPT Codex usage from t
 
 This is a small WinForms app, intended as a portable alternative to an Electron tray app.
 
+## Experimental Gemini monitoring (v0.4.0)
+
+Right-click the tray icon → Gemini OAuth 登录. Select your own Google Cloud **Desktop app** OAuth client JSON locally, then review the browser consent request. This requests the broad `cloud-platform` scope, not a quota-only permission. Never upload the JSON or tokens. The client configuration and refresh token are protected by Windows DPAPI for the current user. Sign in separately on each PC.
+
+No Gemini CLI or remote relay is needed. The Google quota endpoint is internal; live third-party authorization and quota accuracy are not yet verified. To use only Codex, select 关闭 Gemini 监测. This stops polling without revoking access.
+
 ## Features
 
 - Windows system tray indicator for Codex usage
