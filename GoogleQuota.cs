@@ -7,7 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Web;
 namespace CodexUsageTray;
-internal sealed class GoogleError(string message) : Exception(message);
+internal sealed class GoogleError(string message, string? report=null) : Exception(message) { public string Report => report ?? Message; }
 internal static class GoogleQuota
 {
     record Grant(string Id,string Secret,string Refresh);
@@ -56,7 +56,7 @@ internal static class GoogleQuota
     static async Task<Grant> Exchange(HttpClient http,Grant g,Dictionary<string,string> fields){
         fields["client_id"]=g.Id; fields["client_secret"]=g.Secret;
         using var res=await http.PostAsync("https://oauth2.googleapis.com/token",new FormUrlEncodedContent(fields));
-        if(!res.IsSuccessStatusCode)throw new GoogleError($"Google 授权失败 {(int)res.StatusCode}，请重新登录");
+        if(!res.IsSuccessStatusCode)throw GoogleDiagnostic.Parse("OAuth token",(int)res.StatusCode,await res.Content.ReadAsStringAsync());
         var j=await res.Content.ReadFromJsonAsync<JsonElement>();
         string? refresh=j.TryGetProperty("refresh_token",out var f)?f.GetString():g.Refresh;
         if(string.IsNullOrEmpty(refresh))throw new GoogleError("未获得离线授权");
@@ -89,11 +89,10 @@ internal static class GoogleQuota
     }
     static async Task<JsonElement> Post(HttpClient http,string action,object body){
         using var req=new HttpRequestMessage(HttpMethod.Post,"https://daily-cloudcode-pa.googleapis.com/v1internal:"+action){Content=JsonContent.Create(body)};
-        req.Headers.Authorization=new("Bearer",token);req.Headers.UserAgent.ParseAdd("CodexUsageTray/0.4.0");
+        req.Headers.Authorization=new("Bearer",token);req.Headers.UserAgent.ParseAdd("CodexUsageTray/0.4.1");
         using var res=await http.SendAsync(req);
         if(res.StatusCode==HttpStatusCode.Unauthorized){token=null;throw new UnauthorizedAccessException();}
-        if(res.StatusCode==HttpStatusCode.Forbidden)throw new GoogleError(action=="loadCodeAssist"?"项目访问被拒绝 403":"额度访问被拒绝 403");
-        if(!res.IsSuccessStatusCode)throw new GoogleError($"Google HTTP {(int)res.StatusCode}");
+        if(!res.IsSuccessStatusCode)throw GoogleDiagnostic.Parse(action,(int)res.StatusCode,await res.Content.ReadAsStringAsync());
         return await res.Content.ReadFromJsonAsync<JsonElement>();
     }
     public static async Task<GeminiQuota> Fetch(string proxy,int timeout){
@@ -117,6 +116,7 @@ internal static class GoogleQuota
         var g=new Grant("test","local","only");
         if(Open(Seal(g))!=g || Code("GET /?state=a&code=x HTTP/1.1","b")!=null || Code("GET /?state=a&code=x HTTP/1.1","a")!="x" || Challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")!="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")throw new Exception();
         Console.WriteLine("PASS DPAPI, state, PKCE");
+        GoogleDiagnostic.Test();
     }
 #endif
 }

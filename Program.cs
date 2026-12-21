@@ -47,6 +47,7 @@ internal static class Program
     private static DateTimeOffset? LastSuccessAt;
     private static int ConsecutiveFailures;
     static GeminiQuota? Gemini;
+    static string? GeminiReport;
     static string GeminiError = "查询中";
     static DateTimeOffset? GeminiSuccess;
     static bool GeminiBusy, LoggingIn;
@@ -101,16 +102,23 @@ internal static class Program
         menu.Items.Add("设置...", null, (_, _) => ShowSettings());
         menu.Items.Add(Config.ShowFloatingWindow ? "隐藏悬浮窗" : "显示悬浮窗", null, (_, _) => { Config.ShowFloatingWindow = !Config.ShowFloatingWindow; SaveConfig(); if (Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; } BuildMenu(); });
         menu.Items.Add(Config.GeminiEnabled ? "关闭 Gemini 监测" : "开启 Gemini 监测", null, (_,_) => {
-            Config.GeminiEnabled = !Config.GeminiEnabled; Generation++; Gemini = null; GeminiError = "查询中";
+            Config.GeminiEnabled = !Config.GeminiEnabled; Generation++; GeminiReport=null; Gemini = null; GeminiError = "查询中";
             SaveConfig(); UpdateUi(); _ = RefreshGemini();
+        });
+        menu.Items.Add("Gemini 诊断详情", null, (_,_) => {
+            var text = "Codex Usage Tray v" + GitHubUpdater.CurrentVersion + "\r\n" +
+                (!Config.GeminiEnabled ? "Gemini 监测已关闭" : GeminiReport ?? (GeminiError == "" ? "最近一次查询成功" : GeminiError));
+            if (MessageBox.Show(text + "\r\n\r\n复制上述诊断信息？", "Gemini 诊断详情", MessageBoxButtons.YesNo) == DialogResult.Yes) {
+                try { Clipboard.SetText(text); } catch { MessageBox.Show("剪贴板不可用，请重试。"); }
+            }
         });
         menu.Items.Add("Gemini OAuth 登录", null, async (_,_) => {
             if (LoggingIn || GeminiBusy) { MessageBox.Show("正在请求，请稍后再试"); return; }
-            LoggingIn = true; Generation++; Gemini = null; GeminiError = "等待浏览器登录"; UpdateUi();
+            LoggingIn = true; Generation++; GeminiReport=null; Gemini = null; GeminiError = "等待浏览器登录"; UpdateUi();
             try {
                 await GoogleQuota.Login(Config.ProxyUrl);
                 if (!Config.GeminiEnabled) { Config.GeminiEnabled=true; SaveConfig(); }
-            } catch (GoogleError e) { MessageBox.Show(e.Message,"Gemini"); } catch (OperationCanceledException) { MessageBox.Show("登录已取消或超时"); } catch { MessageBox.Show("登录失败，请检查桌面客户端 JSON、网络和授权状态。", "Gemini"); }
+            } catch (GoogleError e) { MessageBox.Show(e.Report,"Gemini"); } catch (OperationCanceledException) { MessageBox.Show("登录已取消或超时"); } catch { MessageBox.Show("登录失败，请检查桌面客户端 JSON、网络和授权状态。", "Gemini"); }
             finally { LoggingIn=false; GeminiError="查询中"; UpdateUi(); _ = RefreshGemini(); }
         });
         menu.Items.Add("打开 Codex 登录", null, (_, _) => StartCodexLogin());
@@ -169,13 +177,14 @@ internal static class Program
         try {
             var reading = await GoogleQuota.Fetch(Config.ProxyUrl,Config.TimeoutMs);
             if (generation != Generation) return;
-            Gemini = reading; GeminiSuccess = DateTimeOffset.Now; GeminiError = "";
+            GeminiReport=null; Gemini = reading; GeminiSuccess = DateTimeOffset.Now; GeminiError = "";
             if (Config.NotificationsEnabled && reading.Low(Config.NotifyThresholdPercent) &&
                 (DateTime.Now-Config.LastGeminiNotifyAt).TotalMinutes >= Config.NotifyCooldownMinutes) {
                 Config.LastGeminiNotifyAt=DateTime.Now;
                 try { SaveConfig(); Tray.ShowBalloonTip(4000,"Gemini 额度偏低",reading.Summary,ToolTipIcon.Warning); } catch { }
             }
         } catch (Exception e) {
+            if (generation == Generation) GeminiReport=(e as GoogleError)?.Report;
             if (generation == Generation) GeminiError = e switch {
                 OperationCanceledException => "查询超时", GoogleError g => g.Message,
                 InvalidDataException or JsonException or KeyNotFoundException => "未返回有效额度",
