@@ -48,7 +48,6 @@ internal static class Program
     private static DateTimeOffset? LastSuccessAt;
     private static int ConsecutiveFailures;
     static GeminiQuota? Gemini;
-    static string? GeminiReport;
     static string GeminiError = "查询中";
     static DateTimeOffset? GeminiSuccess;
     static bool GeminiBusy, LoggingIn;
@@ -98,35 +97,22 @@ internal static class Program
         var menu = new ContextMenuStrip();
         menu.Items.Add(new ToolStripMenuItem(LastUsage?.Summary() ?? $"状态: {LastError}") { Enabled = false });
         if (Config.GeminiEnabled) {
-            menu.Items.Add(new ToolStripMenuItem(GeminiLine) { Enabled=false });
+            if (!LoggingIn && GeminiError is "请重新登录" or "请重新设置")
+                menu.Items.Add("重新设置 Gemini",null,async (_,_)=>await SetupGemini());
+            else menu.Items.Add(new ToolStripMenuItem(GeminiLine) { Enabled=false });
             if (GeminiDetail.Length > 0) menu.Items.Add(new ToolStripMenuItem(GeminiDetail) { Enabled=false });
         }
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("立即刷新", null, async (_, _) => await RefreshUsage());
         menu.Items.Add("设置...", null, (_, _) => ShowSettings());
         menu.Items.Add(Config.ShowFloatingWindow ? "隐藏悬浮窗" : "显示悬浮窗", null, (_, _) => { Config.ShowFloatingWindow = !Config.ShowFloatingWindow; SaveConfig(); if (Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; } BuildMenu(); });
-        menu.Items.Add(LoggingIn ? "查看 Gemini 设置进度" : "一键设置 Gemini", null, async (_,_) => await SetupGemini());
-        var personal=new ToolStripMenuItem("个人订阅模式"){Checked=Config.PersonalQuota,Enabled=!LoggingIn};
-        personal.Click+=async (_,_)=>{
-            if(LoggingIn)return;
-            if(!Config.PersonalQuota && MessageBox.Show("仅适用于允许个人登录的电脑。托盘会隔离 LLM 网关变量，发现用户网关配置时使用独立目录，保留网络代理及系统管理策略。继续并检查 Google 登录？","个人订阅模式",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
-            Config.PersonalQuota=!Config.PersonalQuota;
-            try{SaveConfig();}catch{Config.PersonalQuota=!Config.PersonalQuota;MessageBox.Show("无法保存设置");return;}
-            Generation++; Gemini=null; GeminiReport=null; GeminiError="查询中"; Agy.Configure(Config.PersonalQuota);
-            UpdateUi();
-            if(Config.PersonalQuota)await SetupGemini();else await RefreshGemini();
-        };
-        menu.Items.Add(personal);
-        if(Config.GeminiEnabled) menu.Items.Add("关闭 Gemini 监测", null, (_,_) => {
-            Config.GeminiEnabled=false; Generation++; GeminiReport=null; Gemini=null; GeminiError="未启用";
-            SaveConfig(); UpdateUi();
-        }).Enabled=!LoggingIn;
-        menu.Items.Add("Gemini 诊断详情", null, (_,_) => {
-            var text = "Codex Usage Tray v" + GitHubUpdater.CurrentVersion + "\r\n" +
-                (!Config.GeminiEnabled ? "Gemini 监测已关闭" : GeminiReport ?? (GeminiError == "" ? "最近一次查询成功" : GeminiError));
-            if (MessageBox.Show(text + "\r\n\r\n复制上述诊断信息？", "Gemini 诊断详情", MessageBoxButtons.YesNo) == DialogResult.Yes) {
-                try { Clipboard.SetText(text); } catch { MessageBox.Show("剪贴板不可用，请重试。"); }
-            }
+        string action = LoggingIn ? "查看 Gemini 设置进度" : Config.GeminiEnabled ? "关闭 Gemini 监测" : "开启 Gemini 监测";
+        menu.Items.Add(action, null, async (_,_) => {
+            if (LoggingIn || !Config.GeminiEnabled) { await SetupGemini(); return; }
+            Config.GeminiEnabled=false;
+            try { SaveConfig(); }
+            catch { Config.GeminiEnabled=true; MessageBox.Show("无法保存设置"); return; }
+            Generation++; Gemini=null; GeminiError="未启用"; UpdateUi();
         });
         menu.Items.Add("打开 Codex 登录", null, (_, _) => StartCodexLogin());
         menu.Items.Add(new ToolStripSeparator());
@@ -180,8 +166,12 @@ internal static class Program
     static async Task SetupGemini()
     {
         if(LoggingIn){SetupWindow?.Activate();return;}
-        Agy.Configure(Config.PersonalQuota);
-        LoggingIn=true; Generation++; GeminiReport=null;
+        bool personal=Config.PersonalQuota;
+        if(!personal && Agy.HasGateway){
+            if(MessageBox.Show("检测到网关配置，是否使用独立的个人订阅登录？原配置和网络代理不变。", "Gemini",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
+            personal=true;
+        }
+        LoggingIn=true; Generation++;
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(15));
         using var win=new Form{Text="Gemini · 自动设置",StartPosition=FormStartPosition.CenterScreen,
             FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,ClientSize=new Size(450,158)};
@@ -190,7 +180,7 @@ internal static class Program
         var bar=new ProgressBar{Left=20,Top=52,Width=410,Height=12,Style=ProgressBarStyle.Marquee};
         var cancel=new Button{Text="取消",Left=339,Top=111,Width=90,Height=32};
         cancel.Click+=(_,_)=>win.Close();
-        win.Controls.AddRange(new Control[]{label,bar,cancel,new Label{Text="缺少时自动安装 Google 官方组件（约 325 MB）。\r\n不修改系统 PATH，无需导入 JSON。",Left=20,Top=82,Width=315,Height=65}});
+        win.Controls.AddRange(new Control[]{label,bar,cancel,new Label{Text="首次使用按需安装 Google 官方组件（约 325 MB）。",Left=20,Top=82,Width=315,Height=65}});
         win.FormClosing+=(_,_)=>deadline.Cancel();
         win.Show();win.Activate();
         var progress=new Progress<string>(text=>{
@@ -203,18 +193,19 @@ internal static class Program
         bool ready=false;
         try {
             while(GeminiBusy)await Task.Delay(100,deadline.Token);
+            Agy.Configure(personal);
             await Task.Run(()=>Agy.Setup(Config.ProxyUrl,progress,deadline.Token));
             deadline.Token.ThrowIfCancellationRequested();
-            Config.GeminiEnabled=true; SaveConfig(); Gemini=null; GeminiError="查询中"; ready=true;
+            var old=(Config.GeminiEnabled,Config.PersonalQuota);
+            Config.GeminiEnabled=true; Config.PersonalQuota=personal;
+            try { SaveConfig(); } catch { (Config.GeminiEnabled,Config.PersonalQuota)=old; throw; }
+            Gemini=null; GeminiError="查询中"; ready=true;
         }catch(Exception ex){
-            var msg=ex switch {GoogleError g=>g.Report,OperationCanceledException=>"已取消或超时",HttpRequestException=>"下载失败，请在设置中检查代理和 GitHub 连接。",UnauthorizedAccessException=>"无法写入本地组件目录。",IOException=>"请检查磁盘空间和组件文件占用。",_=>"组件启动失败，请重试。"};
-            GeminiReport=msg;
+            var msg=ex switch {GoogleError g=>g.Message,OperationCanceledException=>"已取消或超时",HttpRequestException=>"下载失败，请在设置中检查代理和 GitHub 连接。",UnauthorizedAccessException=>"无法写入本地组件目录。",IOException=>"请检查磁盘空间和组件文件占用。",_=>"组件启动失败，请重试。"};
+            Agy.Configure(Config.PersonalQuota);
             if(!win.IsDisposed)MessageBox.Show(win,msg,"Gemini 设置");
         }finally{SetupWindow=null;LoggingIn=false;if(!win.IsDisposed)win.Close();UpdateUi();}
-        if(ready){
-            await RefreshGemini();
-            if(Config.GeminiEnabled)MessageBox.Show(GeminiReport ?? Gemini?.Summary ?? GeminiError,"Gemini · 首次查询");
-        }
+        if(ready)await RefreshGemini();
     }
     static async Task RefreshGemini()
     {
@@ -225,21 +216,20 @@ internal static class Program
             GeminiNext=DateTimeOffset.UtcNow.AddMinutes(5);
             var reading = await Task.Run(()=>Agy.Fetch(Config.ProxyUrl,Config.TimeoutMs));
             if (generation != Generation) return;
-            GeminiReport=null; Gemini = reading; GeminiSuccess = DateTimeOffset.Now; GeminiError = "";
+            Gemini = reading; GeminiSuccess = DateTimeOffset.Now; GeminiError = "";
             if (Config.NotificationsEnabled && reading.Low(Config.NotifyThresholdPercent) &&
                 (DateTime.Now-Config.LastGeminiNotifyAt).TotalMinutes >= Config.NotifyCooldownMinutes) {
                 Config.LastGeminiNotifyAt=DateTime.Now;
                 try { SaveConfig(); Tray.ShowBalloonTip(4000,"Gemini 额度偏低",reading.Summary,ToolTipIcon.Warning); } catch { }
             }
         } catch (Exception e) {
-            if (generation == Generation) GeminiReport=(e as GoogleError)?.Report;
             if (generation == Generation) GeminiError = e switch {
                 OperationCanceledException => "查询超时", GoogleError g => g.Message,
                 InvalidDataException or JsonException or KeyNotFoundException => "未返回有效额度",
-                _ => "检查网络或右键登录" };
+                _ => "查询失败，请重试" };
         } finally {
             GeminiBusy = false;
-            if (generation != Generation) _ = RefreshGemini(); else {GeminiReport ??= GeminiError.Length>0 ? GeminiError : null; UpdateUi();}
+            if (generation != Generation) _ = RefreshGemini(); else UpdateUi();
         }
     }
 
@@ -299,7 +289,7 @@ internal static class Program
         Tray.Text = (Config.GeminiEnabled ? $"{GeminiLine}\n{summary}" : $"{summary}\n{detail}").Truncate(63);
         if (Config.GeminiEnabled && GeminiError == "" && Gemini?.Low(Config.NotifyThresholdPercent) == true && level == "ok") level = "warn";
         Floating?.SetStatus(summary, detail, level, GeminiLine, GeminiDetail);
-        Settings?.SetStatus($"{GeminiLine}\r\n{GeminiDetail}\r\n{summary}\r\n{detail}");
+        Settings?.SetStatus(string.Join("\r\n",new[]{summary,detail,GeminiLine,GeminiDetail}.Where(x=>!string.IsNullOrWhiteSpace(x))));
         BuildMenu();
     }
 
@@ -329,21 +319,9 @@ internal static class Program
         if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new Exception("Codex 登录已过期，请在托盘菜单点击“打开 Codex 登录”");
         if (!res.IsSuccessStatusCode) throw new Exception($"HTTP {(int)res.StatusCode}: {res.ReasonPhrase}");
-        // Persist the raw response for diagnostics so the exact (and frequently
-        // changing) rate_limit shape can be inspected locally without a re-login.
-        SaveDebugDump(text);
         return UsageInfo.Parse(text);
     }
 
-    private static void SaveDebugDump(string rawJson)
-    {
-        try
-        {
-            Directory.CreateDirectory(AppDir);
-            File.WriteAllText(Path.Combine(AppDir, "debug-usage.json"), rawJson);
-        }
-        catch { /* best-effort diagnostics only */ }
-    }
     private static void MaybeNotify(UsageInfo usage)
     {
         if (!Config.NotificationsEnabled) return;
@@ -645,16 +623,16 @@ internal sealed class FloatingForm : Form
 
 internal sealed class SettingsForm : Form
 {
-    private readonly TextBox refresh = new(), proxy = new(), auth = new(), endpoint = new(), timeout = new(), threshold = new(), cooldown = new(), status = new();
+    private readonly TextBox refresh = new(), proxy = new(), auth = new(), timeout = new(), threshold = new(), cooldown = new(), status = new();
     private readonly CheckBox floating = new() { Text="显示悬浮窗" }, autostart = new() { Text="开机自启动" }, notify = new() { Text="低额度通知" };
     private readonly AppConfig cfg;
     public SettingsForm(AppConfig c, Action<AppConfig> save, Action login)
     {
         cfg = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(c)) ?? new AppConfig();
-        Text="Codex Usage Tray 设置"; Width=560; Height=600;
+        Text="Codex Usage Tray 设置"; Width=560; Height=546;
         int y=15;
         Button loginBtn = new(){Text="Codex login", Left=15, Top=y, Width=110}; loginBtn.Click += (_,_)=>login(); Controls.Add(loginBtn); y+=42;
-        Add("刷新间隔秒", refresh, ref y, cfg.RefreshSeconds.ToString()); Add("代理", proxy, ref y, cfg.ProxyUrl); Add("auth.json", auth, ref y, cfg.AuthPath); Add("endpoint", endpoint, ref y, cfg.Endpoint); Add("超时ms", timeout, ref y, cfg.TimeoutMs.ToString());
+        Add("刷新间隔秒", refresh, ref y, cfg.RefreshSeconds.ToString()); Add("代理", proxy, ref y, cfg.ProxyUrl); Add("auth.json", auth, ref y, cfg.AuthPath); Add("超时ms", timeout, ref y, cfg.TimeoutMs.ToString());
         floating.Left=15; floating.Top=y; floating.Checked=cfg.ShowFloatingWindow; Controls.Add(floating); autostart.Left=150; autostart.Top=y; autostart.Checked=cfg.AutoStart; Controls.Add(autostart); notify.Left=270; notify.Top=y; notify.Checked=cfg.NotificationsEnabled; Controls.Add(notify); y+=32;
         Add("通知阈值%", threshold, ref y, cfg.NotifyThresholdPercent.ToString()); Add("通知冷却分钟", cooldown, ref y, cfg.NotifyCooldownMinutes.ToString());
         Button btn=new(){Text="保存并刷新", Left=15, Top=y, Width=120};
@@ -667,7 +645,7 @@ internal sealed class SettingsForm : Form
                 MessageBox.Show("请检查数字范围：刷新 10-3600 秒、超时 3000-120000 ms、阈值 1-99%、冷却 1-10080 分钟。", "设置无效");
                 return;
             }
-            cfg.RefreshSeconds=refreshSeconds; cfg.ProxyUrl=proxy.Text; cfg.AuthPath=auth.Text; cfg.Endpoint=endpoint.Text; cfg.TimeoutMs=timeoutMs; cfg.ShowFloatingWindow=floating.Checked; cfg.AutoStart=autostart.Checked; cfg.NotificationsEnabled=notify.Checked; cfg.NotifyThresholdPercent=thresholdPercent; cfg.NotifyCooldownMinutes=cooldownMinutes; save(cfg);
+            cfg.RefreshSeconds=refreshSeconds; cfg.ProxyUrl=proxy.Text; cfg.AuthPath=auth.Text; cfg.TimeoutMs=timeoutMs; cfg.ShowFloatingWindow=floating.Checked; cfg.AutoStart=autostart.Checked; cfg.NotificationsEnabled=notify.Checked; cfg.NotifyThresholdPercent=thresholdPercent; cfg.NotifyCooldownMinutes=cooldownMinutes; save(cfg);
         };
         Controls.Add(btn); y+=45;
         status.Left=15; status.Top=y; status.Width=500; status.Height=120; status.Multiline=true; status.ReadOnly=true; Controls.Add(status);
