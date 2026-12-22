@@ -15,6 +15,7 @@ namespace CodexUsageTray;
 
 internal sealed class AppConfig
 {
+    public bool PersonalQuota { get; set; }
     public bool GeminiEnabled { get; set; }
     public DateTime LastGeminiNotifyAt { get; set; }
     public int RefreshSeconds { get; set; } = 60;
@@ -66,6 +67,7 @@ internal static class Program
         if (!created) return;
         ApplicationConfiguration.Initialize();
         LoadConfig();
+        Agy.Personal=Config.PersonalQuota;
         Tray = new NotifyIcon { Visible = true, Text = "Codex Usage", Icon = MakeIcon("?", "unknown") };
         Tray.DoubleClick += (_, _) => ShowSettings();
         BuildMenu();
@@ -104,6 +106,17 @@ internal static class Program
         menu.Items.Add("设置...", null, (_, _) => ShowSettings());
         menu.Items.Add(Config.ShowFloatingWindow ? "隐藏悬浮窗" : "显示悬浮窗", null, (_, _) => { Config.ShowFloatingWindow = !Config.ShowFloatingWindow; SaveConfig(); if (Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; } BuildMenu(); });
         menu.Items.Add(LoggingIn ? "查看 Gemini 设置进度" : "一键设置 Gemini", null, async (_,_) => await SetupGemini());
+        var personal=new ToolStripMenuItem("个人订阅模式"){Checked=Config.PersonalQuota,Enabled=!LoggingIn};
+        personal.Click+=async (_,_)=>{
+            if(LoggingIn)return;
+            if(!Config.PersonalQuota && MessageBox.Show("仅适用于允许个人登录的电脑。仅本程序启动的 agy 不继承 LLM 网关变量，保留网络代理。继续并检查 Google 登录？","个人订阅模式",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
+            Config.PersonalQuota=!Config.PersonalQuota;
+            try{SaveConfig();}catch{Config.PersonalQuota=!Config.PersonalQuota;MessageBox.Show("无法保存设置");return;}
+            Generation++; Gemini=null; GeminiReport=null; GeminiError="查询中"; Agy.Personal=Config.PersonalQuota;
+            UpdateUi();
+            if(Config.PersonalQuota)await SetupGemini();else await RefreshGemini();
+        };
+        menu.Items.Add(personal);
         if(Config.GeminiEnabled) menu.Items.Add("关闭 Gemini 监测", null, (_,_) => {
             Config.GeminiEnabled=false; Generation++; GeminiReport=null; Gemini=null; GeminiError="未启用";
             SaveConfig(); UpdateUi();
@@ -142,6 +155,7 @@ internal static class Program
     }
     private static void SaveSettingsFromDialog(AppConfig cfg)
     {
+        cfg.PersonalQuota=Config.PersonalQuota;
         cfg.LastGeminiNotifyAt=Config.LastGeminiNotifyAt; cfg.GeminiEnabled=Config.GeminiEnabled;
         cfg.LastLowNotifyAt=Config.LastLowNotifyAt; Generation++;
         Config = cfg;

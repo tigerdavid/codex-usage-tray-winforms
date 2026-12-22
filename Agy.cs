@@ -9,6 +9,17 @@ internal sealed class GoogleError(string message,string? report=null) : Exceptio
 
 internal static class Agy
 {
+    internal static volatile bool Personal;
+    static readonly string[] GatewayKeys={"AGY_LLM_GATEWAY_URL","AGY_LLM_GATEWAY_API_KEY","AGY_ACP_ENABLE_GATEWAY_AUTH"};
+    static bool HasGateway=>!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(GatewayKeys[0]));
+    static string Mode(string text){
+        bool Has(string key)=>text.Contains(key,StringComparison.OrdinalIgnoreCase);
+        if(Has("gateway"))return "网关";
+        if(Has("API key"))return "API Key";
+        if(Has("OAuth"))return "OAuth";
+        if(Has("Google"))return "Google";
+        return "未知模式";
+    }
     const string Url="https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_windows_x64.zip";
     const string ZipHash="6125A39B0DEE763DC826BF16F272DDAA5E535E0057FA95046B9D67C6D5150EBD";
     const string ExeHash="D198EFC2F2B164E5F8662646967354DF2FF73F7D36180FF4D5D9833A2190060B";
@@ -22,6 +33,8 @@ internal static class Agy
         var info=new ProcessStartInfo(path,args){UseShellExecute=false,WorkingDirectory=Home,CreateNoWindow=!interactive,
             RedirectStandardOutput=!interactive,RedirectStandardError=!interactive,RedirectStandardInput=!interactive};
         info.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"]="true";
+        // Personal mode is explicit, affects this child only and preserves network proxy settings.
+        if(Personal && candidate==null)foreach(var key in GatewayKeys)info.Environment.Remove(key);
         if(candidate!=null)info.Environment["TRAY_AGY_CHECK"]=candidate;
         if(!string.IsNullOrWhiteSpace(proxy))info.Environment["HTTPS_PROXY"]=info.Environment["HTTP_PROXY"]=proxy;
         cancel.ThrowIfCancellationRequested();
@@ -74,7 +87,7 @@ internal static class Agy
         if(await Compatible(target))return target;
         var id=Guid.NewGuid().ToString("N");
         using var http=new HttpClient(new HttpClientHandler{Proxy=string.IsNullOrWhiteSpace(proxy)?null:new WebProxy(proxy)}){Timeout=TimeSpan.FromMinutes(10)};
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("CodexUsageTray/0.5.1");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("CodexUsageTray/0.5.2");
         progress.Report("正在连接 Google 官方 GitHub 发布页…");
         using var res=await http.GetAsync(Url,HttpCompletionOption.ResponseHeadersRead,ct);
         if(!res.IsSuccessStatusCode)throw new GoogleError($"下载失败 HTTP {(int)res.StatusCode}，请检查代理后重试");
@@ -101,7 +114,11 @@ internal static class Agy
         cache=null; return target;
     }
     internal static async Task<bool> SignedIn(string path,string proxy,CancellationToken ct)=>
-        (await Run(path,"login --status",proxy,20000,ct)).Exit==0;
+        await LoginMode(path,proxy,ct) is not "未通过";
+    static async Task<string> LoginMode(string path,string proxy,CancellationToken ct){
+        var r=await Run(path,"login --status",proxy,20000,ct);
+        return r.Exit==0 ? Mode(r.Output+"\n"+r.Error) : "未通过";
+    }
     internal static async Task Setup(string proxy,IProgress<string> progress,CancellationToken ct){
         progress.Report("正在检测官方组件…");
         var path=await Find()??await Install(Managed,proxy,progress,ct);
@@ -130,6 +147,7 @@ internal static class Agy
         if(Has("api key","api_key"))return "API Key 模式不支持订阅查询";
         if(Has("keyring","credential manager","keychain"))return "系统凭据存储异常";
         if(Has("terms of service","tos acceptance"))return "服务条款待确认";
+        if(Has("no quota summary is available for this account"))return "当前账号无额度汇总";
         if(Has("no quota","no buckets","no usage"))return "未返回额度窗口";
         if(Has("invalid character","unmarshal","invalid json"))return "响应格式异常";
         if(Has("unknown command","unknown flag"))return "组件命令不兼容";
@@ -139,18 +157,23 @@ internal static class Agy
         var path=await Find()??throw new GoogleError("右键一键设置");
         var report=new List<string>();
         for(int i=1;i<=2;i++){
-            var result=await Run(path,"usage --json",proxy,Math.Clamp(timeout,20000,60000),default);
+            bool independent=i==2 || Personal;
+            var result=await Run(path,independent?"--no-server usage --json":"usage --json",proxy,Math.Clamp(timeout,20000,60000),default);
+            if(independent && result.Exit==2 && result.Error.Contains("no-server")){
+                independent=false;
+                result=await Run(path,"usage --json",proxy,Math.Clamp(timeout,20000,60000),default);
+            }
             if(result.Exit==0)return GeminiQuota.Parse(result.Output);
             var error=result.Error+"\n"+result.Output;
             var reason=Reason(error);
             var stage=Regex.IsMatch(error,@"load\s*code\s*assist",RegexOptions.IgnoreCase)?"项目查询":
                 error.Contains("quota summary",StringComparison.OrdinalIgnoreCase)?"额度汇总":"usage";
-            report.Add($"第 {i} 次 usage：退出码 {result.Exit} · {stage} · {reason}");
+            report.Add($"第 {i} 次 usage（{(independent?"独立":"默认")}）：退出码 {result.Exit} · {stage} · {reason}");
             if(i==1 && !Regex.IsMatch(reason,"403|429|401|SERVICE_DISABLED|地区|条款|API Key")){
                 await Task.Delay(2500);continue;
             }
             string status="检测超时"; bool? signed=null;
-            try{signed=await SignedIn(path,proxy,default);status=signed.Value?"已登录":"未通过";}catch(OperationCanceledException){}
+            try{status=await LoginMode(path,proxy,default);signed=status!="未通过";}catch(OperationCanceledException){}
             var route=string.IsNullOrWhiteSpace(proxy)?"继承系统环境":"已配置";
             if(Uri.TryCreate(proxy,UriKind.Absolute,out var uri) && uri.IsLoopback && uri.Port>0){
                 using var tcp=new System.Net.Sockets.TcpClient();using var ct=new CancellationTokenSource(1500);
@@ -160,6 +183,9 @@ internal static class Agy
             string version="未知";
             try{var v=await Run(path,"--version",proxy,5000,default);var m=Regex.Match(v.Output,@"^\s*(\d{1,3}\.\d{1,3}\.\d{1,3})\s*$");if(m.Success)version=m.Groups[1].Value;}catch{}
             report.Add($"agy {version} · 登录检测：{status}\r\n代理：{route}");
+            report.Add($"网关环境：{(HasGateway?(Personal?"已隔离":"检测到"):"未检测到")}");
+            if(status=="网关" && HasGateway && !Personal)report.Add("若要查询个人订阅，右键选择「个人订阅模式」。");
+            if(status=="API Key")report.Add("API Key 不提供个人订阅额度。");
             if(signed==true && reason=="usage 要求登录")report.Add("登录检测与查询不一致，不能据此判定授权已过期。");
             throw new GoogleError(signed==false?"登录检查失败":"查询失败·见诊断",string.Join("\r\n",report));
         }
