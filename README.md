@@ -13,7 +13,7 @@ The official CLI manages its own credentials. The tray reads `agy usage --json` 
 ## Features
 
 - Windows system tray indicator for Codex usage
-- Floating always-on-top usage card
+- Compact always-on-top card: one row per service, aligned 5h and 7d remaining percentages. Hover for reset times (UTC+8).
 - Shows 5-hour and weekly remaining quota percentages
 - Shows the nearest reset countdown
 - Configurable refresh interval

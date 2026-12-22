@@ -288,7 +288,7 @@ internal static class Program
         oldIcon?.Dispose();
         Tray.Text = (Config.GeminiEnabled ? $"{GeminiLine}\n{summary}" : $"{summary}\n{detail}").Truncate(63);
         if (Config.GeminiEnabled && GeminiError == "" && Gemini?.Low(Config.NotifyThresholdPercent) == true && level == "ok") level = "warn";
-        Floating?.SetStatus(summary, detail, level, GeminiLine, GeminiDetail);
+        Floating?.SetStatus(LastUsage, stale, level, Config.GeminiEnabled, Gemini, GeminiError, LastError);
         Settings?.SetStatus(string.Join("\r\n",new[]{summary,detail,GeminiLine,GeminiDetail}.Where(x=>!string.IsNullOrWhiteSpace(x))));
         BuildMenu();
     }
@@ -477,12 +477,13 @@ internal sealed class FloatingForm : Form
 
     private const int WM_NCLBUTTONDOWN = 0xA1;
     private const int HTCAPTION = 0x2;
-    private const TextFormatFlags MeasureFlags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
-    private readonly Label main = new() { AutoSize=false, ForeColor=Color.White, BackColor=Color.Transparent, Font=new Font("Segoe UI", 11.5f, FontStyle.Bold), Cursor=Cursors.SizeAll, UseMnemonic=false };
-    private readonly Label sub = new() { AutoSize=false, ForeColor=Color.FromArgb(225,225,225), BackColor=Color.Transparent, Font=new Font("Segoe UI", 8.2f, FontStyle.Regular), Cursor=Cursors.SizeAll, UseMnemonic=false };
-    readonly Label gem = new() { ForeColor=Color.White, BackColor=Color.Transparent, UseMnemonic=false };
-    readonly Label hint = new() { ForeColor=Color.Gainsboro, BackColor=Color.Transparent, UseMnemonic=false };
-    private string currentLevel = "unknown";
+    readonly ToolTip tip = new(){InitialDelay=300,ReshowDelay=100,AutoPopDelay=15000,ShowAlways=true};
+    internal record Row(string Name,string First,string Short,string Second,string Week,string State,string Tip);
+    Row codex = new("Codex","5h","—","7d","—","","Codex");
+    Row? gemini;
+    string currentLevel="unknown";
+    const int CardWidth=184, RowHeight=20, Pad=4;
+    protected override void Dispose(bool disposing){if(disposing)tip.Dispose();base.Dispose(disposing);}
 
     public FloatingForm()
     {
@@ -495,16 +496,12 @@ internal sealed class FloatingForm : Form
         Cursor=Cursors.SizeAll;
         DoubleBuffered = true;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        Controls.Add(main); Controls.Add(sub);
-        gem.Font=main.Font; hint.Font=sub.Font;
-        foreach (var row in new[]{gem,hint}) { Controls.Add(row); row.MouseDown+=DragMouseDown; row.Cursor=Cursors.SizeAll; }
-        ClientSize = new Size(ScalePx(238), ScalePx(58));
+        StartPosition=FormStartPosition.Manual;
+        ClientSize = new Size(ScalePx(CardWidth),ScalePx(RowHeight+2*Pad));
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
         Left = area.Right - Width - ScalePx(18);
         Top = area.Bottom - Height - ScalePx(18);
         MouseDown += DragMouseDown;
-        main.MouseDown += DragMouseDown;
-        sub.MouseDown += DragMouseDown;
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -512,11 +509,28 @@ internal sealed class FloatingForm : Form
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
         var paintRect = new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
-        using var path = RoundedRect(paintRect, ScalePx(14));
+        using var path = RoundedRect(paintRect, ScalePx(9));
         using var bg = new LinearGradientBrush(ClientRectangle, LevelColor(currentLevel, true), LevelColor(currentLevel, false), LinearGradientMode.Horizontal);
         e.Graphics.FillPath(bg, path);
         using var borderPen = new Pen(Color.FromArgb(70, Color.White), 1);
         e.Graphics.DrawPath(borderPen, path);
+        using var bold=new Font("Segoe UI",ScalePx(13),FontStyle.Bold,GraphicsUnit.Pixel);
+        using var small=new Font("Segoe UI",ScalePx(12),FontStyle.Regular,GraphicsUnit.Pixel);
+        void DrawRow(Row row,int n){
+            void Cell(string text,int x,int width,bool quiet=false,bool right=false){
+                var rect=new Rectangle(ScalePx(x),ScalePx(Pad+n*RowHeight),ScalePx(width),ScalePx(RowHeight));
+                var flags=TextFormatFlags.SingleLine|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix;
+                if(right)flags|=TextFormatFlags.Right;
+                var color=quiet?Color.FromArgb(208,224,219):Color.White;
+                TextRenderer.DrawText(e.Graphics,text,quiet?small:bold,rect,color,flags);
+            }
+            Cell(row.Name,10,52);
+            if(row.State!=""){Cell(row.State,64,110,true,true);return;}
+            Cell(row.First,56,22,true,true);Cell(row.Short,80,36,false,true);
+            Cell(row.Second,124,16,true,true);Cell(row.Week,141,35,false,true);
+        }
+        DrawRow(codex,0);
+        if(gemini!=null)DrawRow(gemini,1);
         base.OnPaint(e);
     }
 
@@ -535,7 +549,7 @@ internal sealed class FloatingForm : Form
     private void UpdateRoundedRegion()
     {
         if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
-        using var path = RoundedRect(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height), ScalePx(14));
+        using var path = RoundedRect(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height), ScalePx(9));
         Region?.Dispose();
         Region = new Region(path);
     }
@@ -569,54 +583,34 @@ internal sealed class FloatingForm : Form
         SendMessage(Handle, WM_NCLBUTTONDOWN, HTCAPTION, 0);
     }
 
-    public void SetStatus(string m, string s, string level, string quota, string reset)
-    {
-        currentLevel = level;
-        gem.Text=quota; hint.Text=reset;
-        main.Text = m.Truncate(32);
-        sub.Text = s.Truncate(80);
-        LayoutStatus(keepBottomRight: true);
+    static string Percent(double? n)=>n switch { null=>"—", >0 and <1=>"<1%", _=>$"{n:0}%" };
+    static string Reset(DateTimeOffset? t)=>t?.ToOffset(TimeSpan.FromHours(8)).ToString("MM/dd HH:mm")??"—";
+    internal static Row CodexRow(UsageInfo? usage,bool stale,string error){
+        var first=usage?.DisplayPrimary;var second=usage?.DisplaySecondary;
+        if(first?.Label=="W" || (first==null && second?.Label=="5H")) (first,second)=(second,first);
+        string a=first?.Label.ToLowerInvariant()??"5h";
+        string b=second==null || second.Label=="W"?"7d":second.Label.ToLowerInvariant();
+        var state=stale?"数据已过期":usage==null?(error=="启动中"?"查询中":"查询失败"):"";
+        var detail=state!=""?state:$"{a} {Reset(first?.ResetAt)}   {b} {Reset(second?.ResetAt)}";
+        return new("Codex",a,Percent(first?.RemainingPercent),b,Percent(second?.RemainingPercent),state,"Codex   "+detail);
     }
-
-    private void LayoutStatus(bool keepBottomRight)
-    {
-        var oldRight = Right;
-        var oldBottom = Bottom;
-        var hasSub = !string.IsNullOrWhiteSpace(sub.Text);
-        sub.Visible = hasSub;
-
-        var padX = ScalePx(15);
-        var padTop = ScalePx(7);
-        var padBottom = ScalePx(8);
-        var gap = hasSub ? ScalePx(6) : 0;
-        var mainSize = TextRenderer.MeasureText(main.Text, main.Font, new Size(int.MaxValue, int.MaxValue), MeasureFlags);
-        var subSize = hasSub ? TextRenderer.MeasureText(sub.Text, sub.Font, new Size(int.MaxValue, int.MaxValue), MeasureFlags) : Size.Empty;
-        var minW = ScalePx(168);
-        var maxW = Math.Max(minW, Screen.FromControl(this).WorkingArea.Width - ScalePx(36));
-        var targetW = Math.Clamp(Math.Max(mainSize.Width, subSize.Width) + padX * 2 + ScalePx(4), minW, maxW);
-        var targetH = Math.Max(ScalePx(hasSub ? 58 : 42), padTop + mainSize.Height + gap + (hasSub ? subSize.Height : 0) + padBottom);
-
-        var firstH=targetH;
-        foreach (var row in new[]{gem,hint}) {
-            row.Visible=row.Text.Length!=0;
-            if (row.Text.Length==0) continue;
-            var sz=TextRenderer.MeasureText(row.Text,row.Font,new Size(int.MaxValue,int.MaxValue),MeasureFlags);
-            targetW=Math.Clamp(Math.Max(targetW,sz.Width+padX*2+ScalePx(8)),minW,maxW);
-            row.Top=targetH; row.Height=sz.Height+ScalePx(4); targetH+=row.Height;
+    public void SetStatus(UsageInfo? usage,bool stale,string level,bool enabled,GeminiQuota? quota,string error,string codexError){
+        currentLevel=level;
+        codex=CodexRow(usage,stale,codexError);
+        var state=quota==null?(error.Length>7?"查询失败":error):error==""?"":"数据已过期";
+        var detail=state!=""?error:$"5h {Reset(quota?.ShortReset)}   7d {Reset(quota?.WeekReset)}";
+        gemini=enabled?new Row("Gemini","5h",Percent(quota?.Short),"7d",Percent(quota?.Week),state,"Gemini   "+detail):null;
+        var hint="重置时间（北京时间）\n"+codex.Tip+(gemini==null?"":"\n"+gemini.Tip);
+        if(tip.GetToolTip(this)!=hint)tip.SetToolTip(this,hint);
+        LayoutStatus(keepBottomRight:true);
+    }
+    private void LayoutStatus(bool keepBottomRight){
+        var anchor=new Point(Right,Bottom);
+        var size=new Size(ScalePx(CardWidth),ScalePx(2*Pad+RowHeight*(gemini==null?1:2)));
+        if(ClientSize!=size){
+            ClientSize=size;
+            if(keepBottomRight)Location=new Point(anchor.X-Width,anchor.Y-Height);
         }
-        if (gem.Text.Length>0) targetH+=padBottom;
-        ClientSize = new Size(targetW, targetH);
-        var contentW = Math.Max(1, targetW - padX * 2);
-        foreach(var row in new[]{gem,hint}) { row.Left=padX; row.Width=contentW; }
-        main.SetBounds(padX, hasSub ? padTop : Math.Max(padTop, (firstH - mainSize.Height) / 2), contentW, mainSize.Height + ScalePx(2));
-        sub.SetBounds(padX, main.Bottom + gap, contentW, subSize.Height + ScalePx(2));
-
-        if (keepBottomRight)
-        {
-            Left = oldRight - Width;
-            Top = oldBottom - Height;
-        }
-        UpdateRoundedRegion();
         Invalidate();
     }
 }
