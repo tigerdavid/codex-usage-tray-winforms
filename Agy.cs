@@ -10,11 +10,25 @@ internal sealed class GoogleError(string message,string? report=null) : Exceptio
 internal static class Agy
 {
     internal static volatile bool Personal;
+    internal static volatile bool SeparateProfile;
+    static bool UserGateway(){
+        try{
+            var home=Environment.GetEnvironmentVariable("USERPROFILE")??Home;
+            var file=Path.Combine(home,".gemini","config","config.json");
+            if(!File.Exists(file) || new FileInfo(file).Length>2097152)return false;
+            using var doc=System.Text.Json.JsonDocument.Parse(File.ReadAllText(file),new System.Text.Json.JsonDocumentOptions{AllowTrailingCommas=true,CommentHandling=System.Text.Json.JsonCommentHandling.Skip});
+            return doc.RootElement.TryGetProperty("gateway",out var gateway) && gateway.TryGetProperty("url",out var url) && !string.IsNullOrWhiteSpace(url.GetString());
+        }catch{return false;}
+    }
+    internal static void Configure(bool personal){
+        Personal=personal;
+        SeparateProfile=personal && UserGateway();
+    }
     static readonly string[] GatewayKeys={"AGY_LLM_GATEWAY_URL","AGY_LLM_GATEWAY_API_KEY","AGY_ACP_ENABLE_GATEWAY_AUTH"};
     static bool HasGateway=>!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(GatewayKeys[0]));
     static string Mode(string text){
         bool Has(string key)=>text.Contains(key,StringComparison.OrdinalIgnoreCase);
-        if(Has("gateway"))return "网关";
+        if(Has("Signed in via Enterprise LLM Gateway"))return "网关";
         if(Has("API key"))return "API Key";
         if(Has("OAuth"))return "OAuth";
         if(Has("Google"))return "Google";
@@ -35,6 +49,13 @@ internal static class Agy
         info.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"]="true";
         // Personal mode is explicit, affects this child only and preserves network proxy settings.
         if(Personal && candidate==null)foreach(var key in GatewayKeys)info.Environment.Remove(key);
+        if(Personal && SeparateProfile && candidate==null){
+            var home=Path.Combine(Root,"personal-profile");
+            Directory.CreateDirectory(home);
+            info.WorkingDirectory=home;
+            info.Environment["USERPROFILE"]=home;
+            info.Environment["HOME"]=home;
+        }
         if(candidate!=null)info.Environment["TRAY_AGY_CHECK"]=candidate;
         if(!string.IsNullOrWhiteSpace(proxy))info.Environment["HTTPS_PROXY"]=info.Environment["HTTP_PROXY"]=proxy;
         cancel.ThrowIfCancellationRequested();
@@ -87,7 +108,7 @@ internal static class Agy
         if(await Compatible(target))return target;
         var id=Guid.NewGuid().ToString("N");
         using var http=new HttpClient(new HttpClientHandler{Proxy=string.IsNullOrWhiteSpace(proxy)?null:new WebProxy(proxy)}){Timeout=TimeSpan.FromMinutes(10)};
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("CodexUsageTray/0.5.2");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("CodexUsageTray/0.5.3");
         progress.Report("正在连接 Google 官方 GitHub 发布页…");
         using var res=await http.GetAsync(Url,HttpCompletionOption.ResponseHeadersRead,ct);
         if(!res.IsSuccessStatusCode)throw new GoogleError($"下载失败 HTTP {(int)res.StatusCode}，请检查代理后重试");
@@ -119,11 +140,16 @@ internal static class Agy
         var r=await Run(path,"login --status",proxy,20000,ct);
         return r.Exit==0 ? Mode(r.Output+"\n"+r.Error) : "未通过";
     }
+    static GoogleError GatewayError()=>new GoogleError("网关模式",Personal?
+        "官方组件仍报告企业网关；请核对设备管理策略，不更改管理员配置。":
+        "当前为网关登录，个人订阅请在允许个人登录的电脑上勾选「个人订阅模式」。");
     internal static async Task Setup(string proxy,IProgress<string> progress,CancellationToken ct){
         progress.Report("正在检测官方组件…");
         var path=await Find()??await Install(Managed,proxy,progress,ct);
         progress.Report("正在检查登录状态…");
-        if(await SignedIn(path,proxy,ct))return;
+        var mode=await LoginMode(path,proxy,ct);
+        if(mode=="网关")throw GatewayError();
+        if(mode!="未通过")return;
         progress.Report("请在浏览器中完成 Google 登录…");
         var result=await Run(path,"login",proxy,300000,ct,true);
         if(result.Exit!=0 || !await SignedIn(path,proxy,ct))throw new GoogleError("登录未完成，请重新设置");
@@ -184,7 +210,9 @@ internal static class Agy
             try{var v=await Run(path,"--version",proxy,5000,default);var m=Regex.Match(v.Output,@"^\s*(\d{1,3}\.\d{1,3}\.\d{1,3})\s*$");if(m.Success)version=m.Groups[1].Value;}catch{}
             report.Add($"agy {version} · 登录检测：{status}\r\n代理：{route}");
             report.Add($"网关环境：{(HasGateway?(Personal?"已隔离":"检测到"):"未检测到")}");
-            if(status=="网关" && HasGateway && !Personal)report.Add("若要查询个人订阅，右键选择「个人订阅模式」。");
+            report.Add($"用户网关配置：{(UserGateway()?"检测到":"未检测到")} · 独立目录：{(SeparateProfile?"已启用":"未启用")}");
+            if(status=="网关")report.Add(GatewayError().Report);
+            if(status=="未通过" && SeparateProfile)report.Add("请右键 → 一键设置 Gemini，在独立目录下完成首次个人登录。");
             if(status=="API Key")report.Add("API Key 不提供个人订阅额度。");
             if(signed==true && reason=="usage 要求登录")report.Add("登录检测与查询不一致，不能据此判定授权已过期。");
             throw new GoogleError(signed==false?"登录检查失败":"查询失败·见诊断",string.Join("\r\n",report));

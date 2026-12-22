@@ -67,7 +67,7 @@ internal static class Program
         if (!created) return;
         ApplicationConfiguration.Initialize();
         LoadConfig();
-        Agy.Personal=Config.PersonalQuota;
+        Agy.Configure(Config.PersonalQuota);
         Tray = new NotifyIcon { Visible = true, Text = "Codex Usage", Icon = MakeIcon("?", "unknown") };
         Tray.DoubleClick += (_, _) => ShowSettings();
         BuildMenu();
@@ -109,10 +109,10 @@ internal static class Program
         var personal=new ToolStripMenuItem("个人订阅模式"){Checked=Config.PersonalQuota,Enabled=!LoggingIn};
         personal.Click+=async (_,_)=>{
             if(LoggingIn)return;
-            if(!Config.PersonalQuota && MessageBox.Show("仅适用于允许个人登录的电脑。仅本程序启动的 agy 不继承 LLM 网关变量，保留网络代理。继续并检查 Google 登录？","个人订阅模式",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
+            if(!Config.PersonalQuota && MessageBox.Show("仅适用于允许个人登录的电脑。托盘会隔离 LLM 网关变量，发现用户网关配置时使用独立目录，保留网络代理及系统管理策略。继续并检查 Google 登录？","个人订阅模式",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
             Config.PersonalQuota=!Config.PersonalQuota;
             try{SaveConfig();}catch{Config.PersonalQuota=!Config.PersonalQuota;MessageBox.Show("无法保存设置");return;}
-            Generation++; Gemini=null; GeminiReport=null; GeminiError="查询中"; Agy.Personal=Config.PersonalQuota;
+            Generation++; Gemini=null; GeminiReport=null; GeminiError="查询中"; Agy.Configure(Config.PersonalQuota);
             UpdateUi();
             if(Config.PersonalQuota)await SetupGemini();else await RefreshGemini();
         };
@@ -180,6 +180,7 @@ internal static class Program
     static async Task SetupGemini()
     {
         if(LoggingIn){SetupWindow?.Activate();return;}
+        Agy.Configure(Config.PersonalQuota);
         LoggingIn=true; Generation++; GeminiReport=null;
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(15));
         using var win=new Form{Text="Gemini · 自动设置",StartPosition=FormStartPosition.CenterScreen,
