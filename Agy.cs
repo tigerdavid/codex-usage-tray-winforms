@@ -17,7 +17,7 @@ internal static class Agy
     static readonly string Root=Path.Combine(Local,"CodexUsageTrayWinForms");
     static readonly string Managed=Path.Combine(Root,"components","1.6.1");
     static (string Path,long Length,DateTime Modified)? cache;
-    static async Task<(int Exit,string Output)> Run(string path,string args,string proxy,int ms,CancellationToken cancel,bool interactive=false,string? candidate=null)
+    static async Task<(int Exit,string Output,string Error)> Run(string path,string args,string proxy,int ms,CancellationToken cancel,bool interactive=false,string? candidate=null)
     {
         var info=new ProcessStartInfo(path,args){UseShellExecute=false,WorkingDirectory=Home,CreateNoWindow=!interactive,
             RedirectStandardOutput=!interactive,RedirectStandardError=!interactive,RedirectStandardInput=!interactive};
@@ -30,9 +30,9 @@ internal static class Agy
         try {
             if(!interactive)p.StandardInput.Close();
             var output=interactive?Task.FromResult(""):p.StandardOutput.ReadToEndAsync(until.Token);
-            var errors=interactive?Task.CompletedTask:p.StandardError.BaseStream.CopyToAsync(Stream.Null,until.Token);
+            var errors=interactive?Task.FromResult(""):p.StandardError.ReadToEndAsync(until.Token);
             await Task.WhenAll(p.WaitForExitAsync(until.Token),output,errors).WaitAsync(until.Token);
-            return (p.ExitCode,await output);
+            return (p.ExitCode,await output,await errors);
         }catch {try{if(!p.HasExited)p.Kill(true);}catch{} throw;}
     }
     internal static async Task<bool> Compatible(string file)
@@ -74,7 +74,7 @@ internal static class Agy
         if(await Compatible(target))return target;
         var id=Guid.NewGuid().ToString("N");
         using var http=new HttpClient(new HttpClientHandler{Proxy=string.IsNullOrWhiteSpace(proxy)?null:new WebProxy(proxy)}){Timeout=TimeSpan.FromMinutes(10)};
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("CodexUsageTray/0.5.0");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("CodexUsageTray/0.5.1");
         progress.Report("正在连接 Google 官方 GitHub 发布页…");
         using var res=await http.GetAsync(Url,HttpCompletionOption.ResponseHeadersRead,ct);
         if(!res.IsSuccessStatusCode)throw new GoogleError($"下载失败 HTTP {(int)res.StatusCode}，请检查代理后重试");
@@ -111,13 +111,58 @@ internal static class Agy
         var result=await Run(path,"login",proxy,300000,ct,true);
         if(result.Exit!=0 || !await SignedIn(path,proxy,ct))throw new GoogleError("登录未完成，请重新设置");
     }
+    // Reports contain only fixed labels; never pass through CLI stdout, URLs or credentials.
+    internal static string Reason(string text){
+        bool Has(params string[] keys)=>keys.Any(k=>text.Contains(k,StringComparison.OrdinalIgnoreCase));
+        if(Has("proxyconnect","proxy error","proxy authentication","socks connect","proxyconnecttcp"))return "代理连接或认证失败";
+        if(Has("x509","certificate","unknown authority"))return "TLS 证书验证失败";
+        if(Has("no such host","getaddrinfo","name resolution","server misbehaving"))return "DNS 解析失败";
+        if(Has("connection refused","actively refused","connectex","dial tcp"))return "TCP 连接失败";
+        if(Has("timeout","timed out","deadline exceeded"))return "请求超时";
+        if(Has("connection reset","eof","forcibly closed","broken pipe"))return "连接被中断";
+        if(Has("service_disabled"))return "SERVICE_DISABLED";
+        if(Has("unsupported country","not available in your region","location is not supported"))return "服务提示地区不可用";
+        if(Has("invalid_grant","unauthenticated","401","unauthorized"))return "授权无效或过期 (401/invalid_grant)";
+        if(Has("permission_denied","permission denied","forbidden","403"))return "访问被拒绝 (403/权限)";
+        if(Has("429","resource_exhausted","too many requests"))return "请求受限 (429/资源限制)";
+        if(Has("500","502","503","504","service unavailable"))return "上游服务错误 (5xx)";
+        if(Has("please sign in","not signed in","authentication required","please log in"))return "usage 要求登录";
+        if(Has("api key","api_key"))return "API Key 模式不支持订阅查询";
+        if(Has("keyring","credential manager","keychain"))return "系统凭据存储异常";
+        if(Has("terms of service","tos acceptance"))return "服务条款待确认";
+        if(Has("no quota","no buckets","no usage"))return "未返回额度窗口";
+        if(Has("invalid character","unmarshal","invalid json"))return "响应格式异常";
+        if(Has("unknown command","unknown flag"))return "组件命令不兼容";
+        return "未识别的组件错误";
+    }
     internal static async Task<GeminiQuota> Fetch(string proxy,int timeout){
         var path=await Find()??throw new GoogleError("右键一键设置");
-        var result=await Run(path,"usage --json",proxy,Math.Clamp(timeout,20000,60000),default);
-        if(result.Exit!=0){
-            if(!await SignedIn(path,proxy,default))throw new GoogleError("右键设置登录");
-            throw new GoogleError("查询失败",$"官方组件 usage 退出码 {result.Exit}，请检查网络、代理及订阅状态。");
+        var report=new List<string>();
+        for(int i=1;i<=2;i++){
+            var result=await Run(path,"usage --json",proxy,Math.Clamp(timeout,20000,60000),default);
+            if(result.Exit==0)return GeminiQuota.Parse(result.Output);
+            var error=result.Error+"\n"+result.Output;
+            var reason=Reason(error);
+            var stage=Regex.IsMatch(error,@"load\s*code\s*assist",RegexOptions.IgnoreCase)?"项目查询":
+                error.Contains("quota summary",StringComparison.OrdinalIgnoreCase)?"额度汇总":"usage";
+            report.Add($"第 {i} 次 usage：退出码 {result.Exit} · {stage} · {reason}");
+            if(i==1 && !Regex.IsMatch(reason,"403|429|401|SERVICE_DISABLED|地区|条款|API Key")){
+                await Task.Delay(2500);continue;
+            }
+            string status="检测超时"; bool? signed=null;
+            try{signed=await SignedIn(path,proxy,default);status=signed.Value?"已登录":"未通过";}catch(OperationCanceledException){}
+            var route=string.IsNullOrWhiteSpace(proxy)?"继承系统环境":"已配置";
+            if(Uri.TryCreate(proxy,UriKind.Absolute,out var uri) && uri.IsLoopback && uri.Port>0){
+                using var tcp=new System.Net.Sockets.TcpClient();using var ct=new CancellationTokenSource(1500);
+                try{await tcp.ConnectAsync(uri.Host,uri.Port,ct.Token);route=$"本机端口 {uri.Port} 可连接";}
+                catch{route=$"本机端口 {uri.Port} 不可连接";}
+            }
+            string version="未知";
+            try{var v=await Run(path,"--version",proxy,5000,default);var m=Regex.Match(v.Output,@"^\s*(\d{1,3}\.\d{1,3}\.\d{1,3})\s*$");if(m.Success)version=m.Groups[1].Value;}catch{}
+            report.Add($"agy {version} · 登录检测：{status}\r\n代理：{route}");
+            if(signed==true && reason=="usage 要求登录")report.Add("登录检测与查询不一致，不能据此判定授权已过期。");
+            throw new GoogleError(signed==false?"登录检查失败":"查询失败·见诊断",string.Join("\r\n",report));
         }
-        return GeminiQuota.Parse(result.Output);
+        throw new InvalidOperationException();
     }
 }
