@@ -4,11 +4,11 @@ A lightweight Windows tray app for monitoring Codex / ChatGPT Codex usage from t
 
 This is a small WinForms app, intended as a portable alternative to an Electron tray app.
 
-## Experimental Gemini monitoring (v0.4.0)
+## Gemini monitoring (Windows x64, v0.5.0)
 
-Right-click the tray icon → Gemini OAuth 登录. Select your own Google Cloud **Desktop app** OAuth client JSON locally, then review the browser consent request. This requests the broad `cloud-platform` scope, not a quota-only permission. Never upload the JSON or tokens. The client configuration and refresh token are protected by Windows DPAPI for the current user. Sign in separately on each PC.
+Right-click the tray → **一键设置 Gemini**. If prompted, sign in to Google in your browser. The tray checks for a compatible Google-signed Antigravity CLI (`agy` 1.5.22+) and reuses its existing session. If missing, it automatically downloads [Google’s x64 release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.1) (~110 MB), verifies pinned SHA-256 hashes of both ZIP and EXE, and installs under `%LOCALAPPDATA%\CodexUsageTrayWinForms\components`. Allow ~450 MB free space. No administrator rights or PATH changes required. The configured proxy applies to downloads and CLI calls.
 
-No Gemini CLI or remote relay is needed. The Google quota endpoint is internal; live third-party authorization and quota accuracy are not yet verified. To use only Codex, select 关闭 Gemini 监测. This stops polling without revoking access.
+The official CLI manages its own credentials. The tray reads `agy usage --json` on setup, manual refresh and scheduled checks (at most once every five minutes for timer checks). Choose **关闭 Gemini 监测** to stop checks. No Cloud project, OAuth JSON or relay needed. The old experimental OAuth implementation is excluded from the build. Existing v0.4 credentials remain untouched and are not used. Review any previous grants in your Google account before revoking shared access.
 
 ## Features
 

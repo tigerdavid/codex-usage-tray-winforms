@@ -15,17 +15,17 @@ internal record GeminiQuota(double? Short, double? Week, DateTimeOffset? ShortRe
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
-
+        if (root.GetProperty("status").GetString() != "SUCCESS") throw new InvalidDataException();
         double? h = null, w = null;
         DateTimeOffset? hr = null, wr = null;
-        foreach (var group in root.GetProperty("groups").EnumerateArray())
+        foreach (var group in root.GetProperty("command").GetProperty("data").GetProperty("groups").EnumerateArray())
         foreach (var b in group.GetProperty("buckets").EnumerateArray())
         {
-            var id = b.GetProperty("bucketId").GetString();
+            var id = b.GetProperty("id").GetString();
             if (id is not ("gemini-5h" or "gemini-weekly")) continue;
-            if (!b.TryGetProperty("remainingFraction", out var f) || f.ValueKind == JsonValueKind.Null) continue;
+            if (!b.TryGetProperty("remaining_fraction", out var f) || f.ValueKind == JsonValueKind.Null) continue;
             if (!f.TryGetDouble(out double n) || !double.IsFinite(n) || n < 0 || n > 1) throw new InvalidDataException();
-            DateTimeOffset? reset = b.TryGetProperty("resetTime", out var rt) && DateTimeOffset.TryParse(rt.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t) ? t : null;
+            DateTimeOffset? reset = b.TryGetProperty("reset_time", out var rt) && DateTimeOffset.TryParse(rt.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t) ? t : null;
             if (id == "gemini-5h") { h = n * 100; hr = reset; }
             else { w = n * 100; wr = reset; }
         }
@@ -33,4 +33,3 @@ internal record GeminiQuota(double? Short, double? Week, DateTimeOffset? ShortRe
         return new(h,w,hr,wr);
     }
 }
-
