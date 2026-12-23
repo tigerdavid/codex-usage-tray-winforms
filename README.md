@@ -4,17 +4,21 @@ A lightweight Windows tray app for monitoring Codex / ChatGPT Codex usage from t
 
 This is a small WinForms app, intended as a portable alternative to an Electron tray app.
 
-## Gemini Web (Windows x64, v0.5.7)
+## Tray menu (v0.5.9)
 
-Right-click → **开启 Gemini Web 监测**. With Google Chrome installed, sign in once in the separate Chrome window and close that window after [Usage limits](https://gemini.google.com/usage) loads. The tray uses the configured proxy and a dedicated local Chrome profile (`%LOCALAPPDATA%\CodexUsageTrayWinForms\WebChrome057`). It does not copy your regular browser profile or require an extension. **关闭 Gemini Web 监测** stops further checks but retains this local sign-in. Use **重新登录 Gemini Web** to sign out or switch accounts.
+Right-click for refresh, floating window visibility, settings, updates and exit. Use **设置 → 常规** for preferences, **账号与监测** for sign-in and monitoring, and **额度详情** for remaining quotas and reset times. Monitoring switches apply immediately.
+
+## Gemini Web (Windows x64)
+
+**设置 → 账号与监测 → Gemini Web → 开启监测**. With Google Chrome installed, sign in once in the separate Chrome window and close that window after [Usage limits](https://gemini.google.com/usage) loads. The tray uses the configured proxy and a dedicated local Chrome profile (`%LOCALAPPDATA%\CodexUsageTrayWinForms\WebChrome057`). It does not copy your regular browser profile or require an extension. **Gemini Web → 关闭监测** stops further checks but retains this local sign-in. Use **Gemini Web → 重新登录** to sign out or switch accounts.
 
 Every five minutes after a check, a headless Chrome process loads the usage page and exits. The tray parses the rendered page in memory. **Gem Web** shows remaining 5h and weekly percentages, not AI credits. Reset times use the page's timezone. This depends on the website layout and language; if reading fails the row shows a status instead of cached percentages. It is independent of Antigravity.
 
 ## Antigravity Gemini and Claude/GPT monitoring (Windows x64)
 
-Right-click the tray → **开启 Gemini 监测**. If prompted, sign in to Google in your browser. The tray checks for a compatible Google-signed Antigravity CLI (`agy` 1.5.22+) and reuses its existing session. If missing, it automatically downloads [Google’s x64 release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.1) (~110 MB), verifies pinned SHA-256 hashes of both ZIP and EXE, and installs under `%LOCALAPPDATA%\CodexUsageTrayWinForms\components`. Allow ~450 MB free space. No administrator rights or PATH changes required. The configured proxy applies to downloads and CLI calls.
+**设置 → 账号与监测 → Antigravity → 开启监测**. If prompted, sign in to Google in your browser. The tray checks for a compatible Google-signed Antigravity CLI (`agy` 1.5.22+) and reuses its existing session. If missing, it automatically downloads [Google’s x64 release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.1) (~110 MB), verifies pinned SHA-256 hashes of both ZIP and EXE, and installs under `%LOCALAPPDATA%\CodexUsageTrayWinForms\components`. Allow ~450 MB free space. No administrator rights or PATH changes required. The configured proxy applies to downloads and CLI calls.
 
-The official CLI manages its own credentials. The tray reads `agy usage --json` on setup, manual refresh and scheduled checks (at most once every five minutes for timer checks). Choose **关闭 Gemini 监测** to stop checks. No Cloud project, OAuth JSON or relay needed. Personal subscription isolation is retained on upgrade. When a user gateway is detected during setup, the tray asks before enabling personal login. Existing v0.4 credentials remain untouched and are not used. Review any previous grants in your Google account before revoking shared access.
+The official CLI manages its own credentials. The tray reads `agy usage --json` on setup, manual refresh and scheduled checks (at most once every five minutes for timer checks). Choose **Antigravity → 关闭监测** to stop checks. No Cloud project, OAuth JSON or relay needed. Personal subscription isolation is retained on upgrade. When a user gateway is detected during setup, the tray asks before enabling personal login. Existing v0.4 credentials remain untouched and are not used. Review any previous grants in your Google account before revoking shared access.
 
 ## Features
 
@@ -32,7 +36,7 @@ The official CLI manages its own credentials. The tray reads `agy usage --json` 
   - installs/updates `@openai/codex` via npm when needed
   - can install Node.js LTS via winget when npm is missing
 - Manual GitHub Release updater
-  - use the tray menu item `检查 GitHub 更新`
+  - use the tray menu item `检查更新`
   - verifies the release asset SHA-256 digest when GitHub provides one
   - replaces the executable only after the app exits and keeps the previous EXE as a rollback backup
 

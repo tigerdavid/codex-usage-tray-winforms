@@ -106,7 +106,7 @@ internal static class Program
     static string WebDetail=> web==null?"":web.Detail+$" · 更新 {webSuccess:HH:mm:ss}";
     static async Task ReadWeb(bool setup=false){
         if(!Config.WebEnabled || webBusy)return;
-        WebTimer.Stop();webBusy=true;
+        WebTimer.Stop();webBusy=true; BuildMenu();
         int epoch=webEpoch;
         var proxy=Config.ProxyUrl;
         try{
@@ -129,50 +129,40 @@ internal static class Program
     }
     private static void BuildMenu()
     {
-        var menu = new ContextMenuStrip();
-        menu.Items.Add(new ToolStripMenuItem(LastUsage?.Summary() ?? $"状态: {LastError}") { Enabled = false });
-        if (Config.GeminiEnabled) {
-            if (!LoggingIn && GeminiError is "请重新登录" or "请重新设置")
-                menu.Items.Add("重新设置 Gemini",null,async (_,_)=>await SetupGemini());
-            else menu.Items.Add(new ToolStripMenuItem(GeminiLine) { Enabled=false });
-            if (GeminiDetail.Length > 0) menu.Items.Add(new ToolStripMenuItem(GeminiDetail) { Enabled=false });
-            if (ThirdLine!="") menu.Items.Add(new ToolStripMenuItem(ThirdLine){Enabled=false});
-            if (ThirdDetail!="") menu.Items.Add(new ToolStripMenuItem(ThirdDetail){Enabled=false});
+        if (Tray.ContextMenuStrip == null) {
+            var menu = new ContextMenuStrip { ShowImageMargin=false };
+            menu.Items.Add("立即刷新", null, async (_,_)=>await RefreshUsage());
+            menu.Items.Add("显示悬浮窗",null,(_,_)=>{
+                Config.ShowFloatingWindow=!Config.ShowFloatingWindow;
+                try { SaveConfig(); } catch { Config.ShowFloatingWindow=!Config.ShowFloatingWindow; MessageBox.Show("无法保存设置"); return; }
+                Settings?.SyncFloating(Config.ShowFloatingWindow);
+                if(Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; }
+                BuildMenu();
+            }).Name="float";
+            menu.Items.Add("设置…",null,(_,_)=>ShowSettings());
+            menu.Items.Add("检查更新",null,async (_,_)=>await CheckForUpdates()).Name="update";
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出",null,(_,_)=>{Tray.Visible=false;Application.Exit();});
+            Tray.ContextMenuStrip=menu;
         }
-        menu.Items.Add(new ToolStripSeparator());
-        if(Config.WebEnabled){
-            menu.Items.Add(new ToolStripMenuItem(WebLine){Enabled=false});
-            if(web!=null)menu.Items.Add(new ToolStripMenuItem(WebDetail){Enabled=false});
-            if(!webBusy)menu.Items.Add("重新登录 Gemini Web",null,async (_,_)=>await ReadWeb(true));
-        }
-        menu.Items.Add(Config.WebEnabled?"关闭 Gemini Web 监测":"开启 Gemini Web 监测",null,async (_,_)=>{
-            Config.WebEnabled=!Config.WebEnabled;
-            try{SaveConfig();}catch{Config.WebEnabled=!Config.WebEnabled;return;}
-            WebTimer.Stop();webEpoch++;web=null;webState="查询中";UpdateUi();
-            if(Config.WebEnabled)await ReadWeb(!Directory.Exists(WebUsage.Profile));
-        });
-        menu.Items.Add("立即刷新", null, async (_, _) => await RefreshUsage());
-        menu.Items.Add("设置...", null, (_, _) => ShowSettings());
-        menu.Items.Add(Config.ShowFloatingWindow ? "隐藏悬浮窗" : "显示悬浮窗", null, (_, _) => { Config.ShowFloatingWindow = !Config.ShowFloatingWindow; SaveConfig(); if (Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; } BuildMenu(); });
-        string action = LoggingIn ? "查看 Gemini 设置进度" : Config.GeminiEnabled ? "关闭 Gemini 监测" : "开启 Gemini 监测";
-        menu.Items.Add(action, null, async (_,_) => {
-            if (LoggingIn || !Config.GeminiEnabled) { await SetupGemini(); return; }
-            Config.GeminiEnabled=false;
-            try { SaveConfig(); }
-            catch { Config.GeminiEnabled=true; MessageBox.Show("无法保存设置"); return; }
-            Generation++; Gemini=null; GeminiError="未启用"; UpdateUi();
-        });
-        menu.Items.Add("打开 Codex 登录", null, (_, _) => StartCodexLogin());
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(IsCheckingForUpdates ? "正在检查 GitHub 更新..." : $"检查 GitHub 更新（当前 v{GitHubUpdater.CurrentVersion}）", null, async (_, _) => await CheckForUpdates())
-            .Enabled = !IsCheckingForUpdates;
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出", null, (_, _) => { Tray.Visible = false; Application.Exit(); });
-        var oldMenu = Tray.ContextMenuStrip;
-        Tray.ContextMenuStrip = menu;
-        oldMenu?.Dispose();
+        var items=Tray.ContextMenuStrip.Items;
+        items["float"]!.Text=Config.ShowFloatingWindow?"隐藏悬浮窗":"显示悬浮窗";
+        items["update"]!.Enabled=!IsCheckingForUpdates;
+        items["update"]!.Text=IsCheckingForUpdates?"检查中…":"检查更新";
+        Settings?.SyncAccounts(Config,LoggingIn,webBusy);
     }
-
+    private static async Task ToggleWeb(){
+        Config.WebEnabled=!Config.WebEnabled;
+        try{SaveConfig();}catch{Config.WebEnabled=!Config.WebEnabled;MessageBox.Show("无法保存设置");return;}
+        WebTimer.Stop();webEpoch++;web=null;webState="查询中";UpdateUi();
+        if(Config.WebEnabled)await ReadWeb(!Directory.Exists(WebUsage.Profile));
+    }
+    private static async Task ToggleGemini(){
+        if(LoggingIn || !Config.GeminiEnabled){await SetupGemini();return;}
+        Config.GeminiEnabled=false;
+        try{SaveConfig();}catch{Config.GeminiEnabled=true;MessageBox.Show("无法保存设置");return;}
+        Generation++;Gemini=null;GeminiError="未启用";UpdateUi();
+    }
     private static void ShowFloating()
     {
         if (Floating is { IsDisposed: false }) return;
@@ -183,7 +173,7 @@ internal static class Program
     private static void ShowSettings()
     {
         if (Settings is { IsDisposed: false }) { Settings.Activate(); return; }
-        Settings = new SettingsForm(Config, SaveSettingsFromDialog, StartCodexLogin);
+        Settings = new SettingsForm(Config, SaveSettingsFromDialog, StartCodexLogin,ToggleGemini,SetupGemini,ToggleWeb,()=>ReadWeb(true));
         Settings.FormClosed += (_, _) => Settings = null;
         Settings.Show(); UpdateUi();
     }
@@ -219,7 +209,7 @@ internal static class Program
             if(MessageBox.Show("检测到网关配置，是否使用独立的个人订阅登录？原配置和网络代理不变。", "Gemini",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
             personal=true;
         }
-        LoggingIn=true; Generation++;
+        LoggingIn=true; Generation++; BuildMenu();
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(15));
         using var win=new Form{Text="Gemini · 自动设置",StartPosition=FormStartPosition.CenterScreen,
             FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,ClientSize=new Size(450,158)};
@@ -340,7 +330,8 @@ internal static class Program
         if (ThirdLine!="") Tray.Text=$"{summary}\n{GeminiLine}\n{ThirdLine}".Truncate(127);
         if (Config.GeminiEnabled && GeminiError == "" && (Gemini?.Low(Config.NotifyThresholdPercent) == true || Gemini?.Third?.Low(Config.NotifyThresholdPercent) == true) && level == "ok") level = "warn";
         Floating?.SetStatus(LastUsage, stale, level, Config.GeminiEnabled, Gemini, GeminiError, LastError,Config.WebEnabled,web,webState);
-        Settings?.SetStatus(string.Join("\r\n",new[]{summary,detail,GeminiLine,GeminiDetail,ThirdLine,ThirdDetail,WebLine,WebDetail}.Where(x=>!string.IsNullOrWhiteSpace(x))));
+        Settings?.SetStatus((LastUsage==null?"Codex":"Codex   "+summary,detail),
+            (GeminiLine,GeminiDetail),(ThirdLine,ThirdDetail),(WebLine,WebDetail));
         BuildMenu();
     }
 
@@ -368,7 +359,7 @@ internal static class Program
         using var res = await client.SendAsync(req);
         var text = await res.Content.ReadAsStringAsync();
         if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            throw new Exception("Codex 登录已过期，请在托盘菜单点击“打开 Codex 登录”");
+            throw new Exception("Codex 登录已过期，请前往 设置 → 账号与监测 → 登录 Codex");
         if (!res.IsSuccessStatusCode) throw new Exception($"HTTP {(int)res.StatusCode}: {res.ReasonPhrase}");
         return UsageInfo.Parse(text);
     }
@@ -674,19 +665,48 @@ internal sealed class FloatingForm : Form
 
 internal sealed class SettingsForm : Form
 {
-    private readonly TextBox refresh = new(), proxy = new(), auth = new(), timeout = new(), threshold = new(), cooldown = new(), status = new();
+    private readonly TextBox refresh = new(), proxy = new(), auth = new(), timeout = new(), threshold = new(), cooldown = new();
+    readonly Label[] lines=new Label[8];
     private readonly CheckBox floating = new() { Text="显示悬浮窗" }, autostart = new() { Text="开机自启动" }, notify = new() { Text="低额度通知" };
     private readonly AppConfig cfg;
-    public SettingsForm(AppConfig c, Action<AppConfig> save, Action login)
+    readonly TabPage general=new("常规"), accounts=new("账号与监测"), details=new("额度详情");
+    readonly Button agSwitch=new(),agLogin=new(),webSwitch=new(),webLogin=new();
+    public void SyncFloating(bool visible)=>floating.Checked=visible;
+    public void SyncAccounts(AppConfig c,bool busy,bool reading){
+        if(IsDisposed)return;
+        agSwitch.Text=busy?"查看进度":c.GeminiEnabled?"关闭监测":"开启监测";
+        agLogin.Visible=c.GeminiEnabled&&!busy;
+        webSwitch.Text=c.WebEnabled?"关闭监测":"开启监测";
+        webLogin.Visible=c.WebEnabled; webLogin.Enabled=!reading;
+        webLogin.Text=reading?"处理中…":"重新登录";
+    }
+    public SettingsForm(AppConfig c, Action<AppConfig> save, Action login,Func<Task> toggleAG,Func<Task> setupAG,Func<Task> toggleWeb,Func<Task> loginWeb)
     {
         cfg = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(c)) ?? new AppConfig();
-        Text="Codex Usage Tray 设置"; Width=560; Height=546;
-        int y=15;
-        Button loginBtn = new(){Text="Codex login", Left=15, Top=y, Width=110}; loginBtn.Click += (_,_)=>login(); Controls.Add(loginBtn); y+=42;
+        Text=$"Codex Usage Tray   ·   设置   v{GitHubUpdater.CurrentVersion}";
+        StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;
+        AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
+        Font=new Font("Microsoft YaHei UI",9);ClientSize=new Size(550,360);
+        var tabs=new TabControl{Dock=DockStyle.Fill,Padding=new Point(14,6)};
+        tabs.TabPages.AddRange(new[]{general,accounts,details});Controls.Add(tabs);
+        foreach(TabPage page in tabs.TabPages)page.UseVisualStyleBackColor=true;
+        void LabelAt(string text,int top,int width=240)=>accounts.Controls.Add(new Label{Text=text,Left=20,Top=top,Width=width,Height=30});
+        void Place(Button button,string text,int x,int top,Func<Task> action){
+            button.SetBounds(x,top,112,32);button.Text=text;button.UseVisualStyleBackColor=true;
+            button.Click+=async (_,_)=>await action();accounts.Controls.Add(button);
+        }
+        LabelAt("Codex",30);Place(new Button(),"登录 Codex",400,23,()=>{login();return Task.CompletedTask;});
+        LabelAt("Antigravity  ·  含 Claude/GPT",93);
+        Place(agLogin,"重新设置",278,86,setupAG);Place(agSwitch,"",400,86,toggleAG);
+        LabelAt("Gemini Web",156);Place(webLogin,"重新登录",278,149,loginWeb);Place(webSwitch,"",400,149,toggleWeb);
+        LabelAt("监测开关立即生效。更改代理后，请先在「常规」中保存。",216,500);
+        LabelAt("首次开启 Gemini Web 时，登录后请关闭专用 Chrome 窗口。",246,500);
+        SyncAccounts(c,false,false);
+        int y=16;
         Add("刷新间隔秒", refresh, ref y, cfg.RefreshSeconds.ToString()); Add("代理", proxy, ref y, cfg.ProxyUrl); Add("auth.json", auth, ref y, cfg.AuthPath); Add("超时ms", timeout, ref y, cfg.TimeoutMs.ToString());
-        floating.Left=15; floating.Top=y; floating.Checked=cfg.ShowFloatingWindow; Controls.Add(floating); autostart.Left=150; autostart.Top=y; autostart.Checked=cfg.AutoStart; Controls.Add(autostart); notify.Left=270; notify.Top=y; notify.Checked=cfg.NotificationsEnabled; Controls.Add(notify); y+=32;
+        floating.Left=15; floating.Top=y; floating.Checked=cfg.ShowFloatingWindow; general.Controls.Add(floating); autostart.Left=150; autostart.Top=y; autostart.Checked=cfg.AutoStart; general.Controls.Add(autostart); notify.Left=270; notify.Top=y; notify.Checked=cfg.NotificationsEnabled; general.Controls.Add(notify); y+=32;
         Add("通知阈值%", threshold, ref y, cfg.NotifyThresholdPercent.ToString()); Add("通知冷却分钟", cooldown, ref y, cfg.NotifyCooldownMinutes.ToString());
-        Button btn=new(){Text="保存并刷新", Left=15, Top=y, Width=120};
+        Button btn=new(){Text="保存并刷新", Left=15, Top=y+3, Width=120, Height=32};
         btn.Click += (_,_) => {
             if (!int.TryParse(refresh.Text, out var refreshSeconds) || refreshSeconds is < 10 or > 3600
                 || !int.TryParse(timeout.Text, out var timeoutMs) || timeoutMs is < 3000 or > 120000
@@ -698,9 +718,23 @@ internal sealed class SettingsForm : Form
             }
             cfg.RefreshSeconds=refreshSeconds; cfg.ProxyUrl=proxy.Text; cfg.AuthPath=auth.Text; cfg.TimeoutMs=timeoutMs; cfg.ShowFloatingWindow=floating.Checked; cfg.AutoStart=autostart.Checked; cfg.NotificationsEnabled=notify.Checked; cfg.NotifyThresholdPercent=thresholdPercent; cfg.NotifyCooldownMinutes=cooldownMinutes; save(cfg);
         };
-        Controls.Add(btn); y+=45;
-        status.Left=15; status.Top=y; status.Width=500; status.Height=120; status.ScrollBars=ScrollBars.Vertical; status.Multiline=true; status.ReadOnly=true; Controls.Add(status);
+        general.Controls.Add(btn); y+=45;
+        details.AutoScroll=true;
+        for(int i=0;i<lines.Length;i++){
+            var line=lines[i]=new Label{Left=16,Top=14+i/2*72+i%2*24,Width=495,Height=i%2==0?24:44,AutoEllipsis=true,UseMnemonic=false};
+            if(i%2==0)line.Font=new Font(Font,FontStyle.Bold);else line.ForeColor=SystemColors.GrayText;
+            details.Controls.Add(line);
+        }
     }
-    private void Add(string label, TextBox box, ref int y, string value) { Controls.Add(new Label{Text=label, Left=15, Top=y+4, Width=95}); box.Left=120; box.Top=y; box.Width=390; box.Text=value; Controls.Add(box); y+=32; }
-    public void SetStatus(string s) { if (!IsDisposed) status.Text=s; }
+    private void Add(string label, TextBox box, ref int y, string value) { general.Controls.Add(new Label{Text=label, Left=15, Top=y+4, Width=95}); box.Left=120; box.Top=y; box.Width=390; box.Text=value; general.Controls.Add(box); y+=32; }
+    public void SetStatus(params (string Title,string Detail)[] groups){
+        if(IsDisposed)return;
+        int i=0;
+        foreach(var row in groups){
+            if(string.IsNullOrWhiteSpace(row.Title))continue;
+            lines[i++].Text=row.Title;
+            lines[i++].Text=row.Detail;
+        }
+        while(i<lines.Length)lines[i++].Text="";
+    }
 }
