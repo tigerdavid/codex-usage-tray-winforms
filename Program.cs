@@ -55,6 +55,8 @@ internal static class Program
     static Form? SetupWindow;
     static int Generation;
     static string GeminiLine => !Config.GeminiEnabled ? "" : Gemini == null ? "Gemini   " + GeminiError : Gemini.Summary + (GeminiError == "" ? "" : " · 已过期");
+    static string ThirdLine => Config.GeminiEnabled && Gemini?.Third is {} pool ? pool.Summary + (GeminiError==""?"":" · 已过期") : "";
+    static string ThirdDetail => ThirdLine!="" && GeminiError=="" ? Gemini!.Third!.Detail : "";
     static string GeminiDetail => !Config.GeminiEnabled ? "" : Gemini == null ? "" : GeminiError != "" ? $"上次成功 {GeminiSuccess:HH:mm:ss} · {GeminiError}" : Gemini.Detail + $" · 更新 {GeminiSuccess:HH:mm:ss}";
     private static bool IsRefreshing = false;
     private static bool IsCheckingForUpdates = false;
@@ -101,6 +103,8 @@ internal static class Program
                 menu.Items.Add("重新设置 Gemini",null,async (_,_)=>await SetupGemini());
             else menu.Items.Add(new ToolStripMenuItem(GeminiLine) { Enabled=false });
             if (GeminiDetail.Length > 0) menu.Items.Add(new ToolStripMenuItem(GeminiDetail) { Enabled=false });
+            if (ThirdLine!="") menu.Items.Add(new ToolStripMenuItem(ThirdLine){Enabled=false});
+            if (ThirdDetail!="") menu.Items.Add(new ToolStripMenuItem(ThirdDetail){Enabled=false});
         }
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("立即刷新", null, async (_, _) => await RefreshUsage());
@@ -217,10 +221,11 @@ internal static class Program
             var reading = await Task.Run(()=>Agy.Fetch(Config.ProxyUrl,Config.TimeoutMs));
             if (generation != Generation) return;
             Gemini = reading; GeminiSuccess = DateTimeOffset.Now; GeminiError = "";
-            if (Config.NotificationsEnabled && reading.Low(Config.NotifyThresholdPercent) &&
+            var low = new[]{reading,reading.Third}.Where(x=>x?.Low(Config.NotifyThresholdPercent)==true).Select(x=>x!.Summary).ToArray();
+            if (Config.NotificationsEnabled && low.Length>0 &&
                 (DateTime.Now-Config.LastGeminiNotifyAt).TotalMinutes >= Config.NotifyCooldownMinutes) {
                 Config.LastGeminiNotifyAt=DateTime.Now;
-                try { SaveConfig(); Tray.ShowBalloonTip(4000,"Gemini 额度偏低",reading.Summary,ToolTipIcon.Warning); } catch { }
+                try { SaveConfig(); Tray.ShowBalloonTip(4000,"Antigravity 额度偏低",string.Join("\n",low),ToolTipIcon.Warning); } catch { }
             }
         } catch (Exception e) {
             if (generation == Generation) GeminiError = e switch {
@@ -287,9 +292,10 @@ internal static class Program
         Tray.Icon = MakeIcon(iconText, level);
         oldIcon?.Dispose();
         Tray.Text = (Config.GeminiEnabled ? $"{GeminiLine}\n{summary}" : $"{summary}\n{detail}").Truncate(63);
-        if (Config.GeminiEnabled && GeminiError == "" && Gemini?.Low(Config.NotifyThresholdPercent) == true && level == "ok") level = "warn";
+        if (ThirdLine!="") Tray.Text=$"{summary}\n{GeminiLine}\n{ThirdLine}".Truncate(127);
+        if (Config.GeminiEnabled && GeminiError == "" && (Gemini?.Low(Config.NotifyThresholdPercent) == true || Gemini?.Third?.Low(Config.NotifyThresholdPercent) == true) && level == "ok") level = "warn";
         Floating?.SetStatus(LastUsage, stale, level, Config.GeminiEnabled, Gemini, GeminiError, LastError);
-        Settings?.SetStatus(string.Join("\r\n",new[]{summary,detail,GeminiLine,GeminiDetail}.Where(x=>!string.IsNullOrWhiteSpace(x))));
+        Settings?.SetStatus(string.Join("\r\n",new[]{summary,detail,GeminiLine,GeminiDetail,ThirdLine,ThirdDetail}.Where(x=>!string.IsNullOrWhiteSpace(x))));
         BuildMenu();
     }
 
@@ -480,9 +486,9 @@ internal sealed class FloatingForm : Form
     readonly ToolTip tip = new(){InitialDelay=300,ReshowDelay=100,AutoPopDelay=15000,ShowAlways=true};
     internal record Row(string Name,string First,string Short,string Second,string Week,string State,string Tip);
     Row codex = new("Codex","5h","—","7d","—","","Codex");
-    Row? gemini;
+    Row? gemini, third;
     string currentLevel="unknown";
-    const int CardWidth=184, RowHeight=20, Pad=4;
+    const int CardWidth=216, RowHeight=20, Pad=4;
     protected override void Dispose(bool disposing){if(disposing)tip.Dispose();base.Dispose(disposing);}
 
     public FloatingForm()
@@ -524,13 +530,14 @@ internal sealed class FloatingForm : Form
                 var color=quiet?Color.FromArgb(208,224,219):Color.White;
                 TextRenderer.DrawText(e.Graphics,text,quiet?small:bold,rect,color,flags);
             }
-            Cell(row.Name,10,52);
-            if(row.State!=""){Cell(row.State,64,110,true,true);return;}
-            Cell(row.First,56,22,true,true);Cell(row.Short,80,36,false,true);
-            Cell(row.Second,124,16,true,true);Cell(row.Week,141,35,false,true);
+            Cell(row.Name,10,78);
+            if(row.State!=""){Cell(row.State,90,110,true,true);return;}
+            Cell(row.First,80,22,true,true);Cell(row.Short,104,36,false,true);
+            Cell(row.Second,148,16,true,true);Cell(row.Week,165,35,false,true);
         }
         DrawRow(codex,0);
         if(gemini!=null)DrawRow(gemini,1);
+        if(third!=null)DrawRow(third,2);
         base.OnPaint(e);
     }
 
@@ -600,13 +607,15 @@ internal sealed class FloatingForm : Form
         var state=quota==null?(error.Length>7?"查询失败":error):error==""?"":"数据已过期";
         var detail=state!=""?error:$"5h {Reset(quota?.ShortReset)}   7d {Reset(quota?.WeekReset)}";
         gemini=enabled?new Row("Gemini","5h",Percent(quota?.Short),"7d",Percent(quota?.Week),state,"Gemini   "+detail):null;
-        var hint="重置时间（北京时间）\n"+codex.Tip+(gemini==null?"":"\n"+gemini.Tip);
+        third=enabled && quota?.Third is {} pool ? new Row(pool.Label,"5h",Percent(pool.Short),"7d",Percent(pool.Week),state,
+            pool.Label+"   "+(state!=""?error:$"5h {Reset(pool.ShortReset)}   7d {Reset(pool.WeekReset)}")):null;
+        var hint="重置时间（北京时间）\n"+codex.Tip+(gemini==null?"":"\n"+gemini.Tip)+(third==null?"":"\n"+third.Tip);
         if(tip.GetToolTip(this)!=hint)tip.SetToolTip(this,hint);
         LayoutStatus(keepBottomRight:true);
     }
     private void LayoutStatus(bool keepBottomRight){
         var anchor=new Point(Right,Bottom);
-        var size=new Size(ScalePx(CardWidth),ScalePx(2*Pad+RowHeight*(gemini==null?1:2)));
+        var size=new Size(ScalePx(CardWidth),ScalePx(2*Pad+RowHeight*(third!=null?3:gemini==null?1:2)));
         if(ClientSize!=size){
             ClientSize=size;
             if(keepBottomRight)Location=new Point(anchor.X-Width,anchor.Y-Height);
@@ -642,7 +651,7 @@ internal sealed class SettingsForm : Form
             cfg.RefreshSeconds=refreshSeconds; cfg.ProxyUrl=proxy.Text; cfg.AuthPath=auth.Text; cfg.TimeoutMs=timeoutMs; cfg.ShowFloatingWindow=floating.Checked; cfg.AutoStart=autostart.Checked; cfg.NotificationsEnabled=notify.Checked; cfg.NotifyThresholdPercent=thresholdPercent; cfg.NotifyCooldownMinutes=cooldownMinutes; save(cfg);
         };
         Controls.Add(btn); y+=45;
-        status.Left=15; status.Top=y; status.Width=500; status.Height=120; status.Multiline=true; status.ReadOnly=true; Controls.Add(status);
+        status.Left=15; status.Top=y; status.Width=500; status.Height=120; status.ScrollBars=ScrollBars.Vertical; status.Multiline=true; status.ReadOnly=true; Controls.Add(status);
     }
     private void Add(string label, TextBox box, ref int y, string value) { Controls.Add(new Label{Text=label, Left=15, Top=y+4, Width=95}); box.Left=120; box.Top=y; box.Width=390; box.Text=value; Controls.Add(box); y+=32; }
     public void SetStatus(string s) { if (!IsDisposed) status.Text=s; }
