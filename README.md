@@ -4,7 +4,13 @@ A lightweight Windows tray app for monitoring Codex / ChatGPT Codex usage from t
 
 This is a small WinForms app, intended as a portable alternative to an Electron tray app.
 
-## Gemini monitoring (Windows x64, v0.5.4)
+## Gemini Web (Windows x64, v0.5.7)
+
+Right-click → **开启 Gemini Web 监测**. With Google Chrome installed, sign in once in the separate Chrome window and close that window after [Usage limits](https://gemini.google.com/usage) loads. The tray uses the configured proxy and a dedicated local Chrome profile (`%LOCALAPPDATA%\CodexUsageTrayWinForms\WebChrome057`). It does not copy your regular browser profile or require an extension. **关闭 Gemini Web 监测** stops further checks but retains this local sign-in. Use **重新登录 Gemini Web** to sign out or switch accounts.
+
+Every five minutes after a check, a headless Chrome process loads the usage page and exits. The tray parses the rendered page in memory. **Gem Web** shows remaining 5h and weekly percentages, not AI credits. Reset times use the page's timezone. This depends on the website layout and language; if reading fails the row shows a status instead of cached percentages. It is independent of Antigravity.
+
+## Antigravity Gemini and Claude/GPT monitoring (Windows x64)
 
 Right-click the tray → **开启 Gemini 监测**. If prompted, sign in to Google in your browser. The tray checks for a compatible Google-signed Antigravity CLI (`agy` 1.5.22+) and reuses its existing session. If missing, it automatically downloads [Google’s x64 release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.1) (~110 MB), verifies pinned SHA-256 hashes of both ZIP and EXE, and installs under `%LOCALAPPDATA%\CodexUsageTrayWinForms\components`. Allow ~450 MB free space. No administrator rights or PATH changes required. The configured proxy applies to downloads and CLI calls.
 

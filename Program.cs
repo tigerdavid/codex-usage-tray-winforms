@@ -16,6 +16,7 @@ namespace CodexUsageTray;
 internal sealed class AppConfig
 {
     public bool PersonalQuota { get; set; }
+    public bool WebEnabled { get; set; }
     public bool GeminiEnabled { get; set; }
     public DateTime LastGeminiNotifyAt { get; set; }
     public int RefreshSeconds { get; set; } = 60;
@@ -76,6 +77,7 @@ internal static class Program
         Timer = new System.Windows.Forms.Timer { Interval = Math.Max(10, Config.RefreshSeconds) * 1000 };
         Timer.Tick += async (_, _) => await RefreshUsage(true);
         Timer.Start();
+        WebTimer.Tick+=async (_,_)=>await ReadWeb();
         _ = RefreshUsage();
         Application.Run();
     }
@@ -94,6 +96,37 @@ internal static class Program
         File.WriteAllText(ConfigPath, JsonSerializer.Serialize(Config, new JsonSerializerOptions { WriteIndented = true }));
     }
 
+    static WebUsage? web;
+    static bool webBusy;
+    static int webEpoch;
+    static DateTimeOffset webSuccess;
+    static readonly System.Windows.Forms.Timer WebTimer=new(){Interval=300000};
+    static string webState="查询中";
+    static string WebLine=>!Config.WebEnabled?"":web?.Summary??("Gemini Web · "+webState);
+    static string WebDetail=> web==null?"":web.Detail+$" · 更新 {webSuccess:HH:mm:ss}";
+    static async Task ReadWeb(bool setup=false){
+        if(!Config.WebEnabled || webBusy)return;
+        WebTimer.Stop();webBusy=true;
+        int epoch=webEpoch;
+        var proxy=Config.ProxyUrl;
+        try{
+            if(setup){
+                web=null;webState="登录后关窗";UpdateUi();
+                await Task.Run(()=>WebUsage.Run(proxy,true));
+                if(epoch!=webEpoch)return;
+                webState="查询中";UpdateUi();
+            }
+            var reading=await Task.Run(()=>WebUsage.Run(proxy,false));
+            if(epoch!=webEpoch)return;
+            web=reading;webSuccess=DateTimeOffset.Now;webState="";
+        }catch(Exception ex){
+            if(epoch==webEpoch){web=null;webState=ex is GoogleError ? ex.Message : "查询失败";}
+        }finally{
+            webBusy=false;
+            WebTimer.Enabled=Config.WebEnabled;
+            UpdateUi();
+        }
+    }
     private static void BuildMenu()
     {
         var menu = new ContextMenuStrip();
@@ -107,6 +140,17 @@ internal static class Program
             if (ThirdDetail!="") menu.Items.Add(new ToolStripMenuItem(ThirdDetail){Enabled=false});
         }
         menu.Items.Add(new ToolStripSeparator());
+        if(Config.WebEnabled){
+            menu.Items.Add(new ToolStripMenuItem(WebLine){Enabled=false});
+            if(web!=null)menu.Items.Add(new ToolStripMenuItem(WebDetail){Enabled=false});
+            if(!webBusy)menu.Items.Add("重新登录 Gemini Web",null,async (_,_)=>await ReadWeb(true));
+        }
+        menu.Items.Add(Config.WebEnabled?"关闭 Gemini Web 监测":"开启 Gemini Web 监测",null,async (_,_)=>{
+            Config.WebEnabled=!Config.WebEnabled;
+            try{SaveConfig();}catch{Config.WebEnabled=!Config.WebEnabled;return;}
+            WebTimer.Stop();webEpoch++;web=null;webState="查询中";UpdateUi();
+            if(Config.WebEnabled)await ReadWeb(!Directory.Exists(WebUsage.Profile));
+        });
         menu.Items.Add("立即刷新", null, async (_, _) => await RefreshUsage());
         menu.Items.Add("设置...", null, (_, _) => ShowSettings());
         menu.Items.Add(Config.ShowFloatingWindow ? "隐藏悬浮窗" : "显示悬浮窗", null, (_, _) => { Config.ShowFloatingWindow = !Config.ShowFloatingWindow; SaveConfig(); if (Config.ShowFloatingWindow) ShowFloating(); else { Floating?.Close(); Floating=null; } BuildMenu(); });
@@ -146,7 +190,7 @@ internal static class Program
     private static void SaveSettingsFromDialog(AppConfig cfg)
     {
         cfg.PersonalQuota=Config.PersonalQuota;
-        cfg.LastGeminiNotifyAt=Config.LastGeminiNotifyAt; cfg.GeminiEnabled=Config.GeminiEnabled;
+        cfg.WebEnabled=Config.WebEnabled; cfg.LastGeminiNotifyAt=Config.LastGeminiNotifyAt; cfg.GeminiEnabled=Config.GeminiEnabled;
         cfg.LastLowNotifyAt=Config.LastLowNotifyAt; Generation++;
         Config = cfg;
         Config.RefreshSeconds = Math.Max(10, Config.RefreshSeconds);
@@ -240,6 +284,7 @@ internal static class Program
 
     private static async Task RefreshUsage(bool scheduled=false)
     {
+        if(!scheduled) _ = ReadWeb();
         if(!scheduled || DateTimeOffset.UtcNow>=GeminiNext) _ = RefreshGemini();
         if (IsRefreshing) return;
         IsRefreshing = true;
@@ -294,8 +339,8 @@ internal static class Program
         Tray.Text = (Config.GeminiEnabled ? $"{GeminiLine}\n{summary}" : $"{summary}\n{detail}").Truncate(63);
         if (ThirdLine!="") Tray.Text=$"{summary}\n{GeminiLine}\n{ThirdLine}".Truncate(127);
         if (Config.GeminiEnabled && GeminiError == "" && (Gemini?.Low(Config.NotifyThresholdPercent) == true || Gemini?.Third?.Low(Config.NotifyThresholdPercent) == true) && level == "ok") level = "warn";
-        Floating?.SetStatus(LastUsage, stale, level, Config.GeminiEnabled, Gemini, GeminiError, LastError);
-        Settings?.SetStatus(string.Join("\r\n",new[]{summary,detail,GeminiLine,GeminiDetail,ThirdLine,ThirdDetail}.Where(x=>!string.IsNullOrWhiteSpace(x))));
+        Floating?.SetStatus(LastUsage, stale, level, Config.GeminiEnabled, Gemini, GeminiError, LastError,Config.WebEnabled,web,webState);
+        Settings?.SetStatus(string.Join("\r\n",new[]{summary,detail,GeminiLine,GeminiDetail,ThirdLine,ThirdDetail,WebLine,WebDetail}.Where(x=>!string.IsNullOrWhiteSpace(x))));
         BuildMenu();
     }
 
@@ -486,7 +531,8 @@ internal sealed class FloatingForm : Form
     readonly ToolTip tip = new(){InitialDelay=300,ReshowDelay=100,AutoPopDelay=15000,ShowAlways=true};
     internal record Row(string Name,string First,string Short,string Second,string Week,string State,string Tip);
     Row codex = new("Codex","5h","—","7d","—","","Codex");
-    Row? gemini, third;
+    Row? gemini, third, webRow;
+    int Rows=>1+(gemini==null?0:1)+(third==null?0:1)+(webRow==null?0:1);
     string currentLevel="unknown";
     const int CardWidth=216, RowHeight=20, Pad=4;
     protected override void Dispose(bool disposing){if(disposing)tip.Dispose();base.Dispose(disposing);}
@@ -538,6 +584,7 @@ internal sealed class FloatingForm : Form
         DrawRow(codex,0);
         if(gemini!=null)DrawRow(gemini,1);
         if(third!=null)DrawRow(third,2);
+        if(webRow!=null)DrawRow(webRow,Rows-1);
         base.OnPaint(e);
     }
 
@@ -601,7 +648,7 @@ internal sealed class FloatingForm : Form
         var detail=state!=""?state:$"{a} {Reset(first?.ResetAt)}   {b} {Reset(second?.ResetAt)}";
         return new("Codex",a,Percent(first?.RemainingPercent),b,Percent(second?.RemainingPercent),state,"Codex   "+detail);
     }
-    public void SetStatus(UsageInfo? usage,bool stale,string level,bool enabled,GeminiQuota? quota,string error,string codexError){
+    public void SetStatus(UsageInfo? usage,bool stale,string level,bool enabled,GeminiQuota? quota,string error,string codexError,bool showWeb=false,WebUsage? web=null,string webState="查询中"){
         currentLevel=level;
         codex=CodexRow(usage,stale,codexError);
         var state=quota==null?(error.Length>7?"查询失败":error):error==""?"":"数据已过期";
@@ -609,13 +656,14 @@ internal sealed class FloatingForm : Form
         gemini=enabled?new Row("Gemini","5h",Percent(quota?.Short),"7d",Percent(quota?.Week),state,"Gemini   "+detail):null;
         third=enabled && quota?.Third is {} pool ? new Row(pool.Label,"5h",Percent(pool.Short),"7d",Percent(pool.Week),state,
             pool.Label+"   "+(state!=""?error:$"5h {Reset(pool.ShortReset)}   7d {Reset(pool.WeekReset)}")):null;
-        var hint="重置时间（北京时间）\n"+codex.Tip+(gemini==null?"":"\n"+gemini.Tip)+(third==null?"":"\n"+third.Tip);
+        webRow=!showWeb?null:new Row("Gem Web","5h",Percent(web?.Short),"7d",Percent(web?.Week),web==null?webState:"","Gemini Web   "+(web?.Detail??webState));
+        var hint="重置时间（Web 按网页时间，其余为北京时间）\n"+codex.Tip+(gemini==null?"":"\n"+gemini.Tip)+(third==null?"":"\n"+third.Tip)+(webRow==null?"":"\n"+webRow.Tip);
         if(tip.GetToolTip(this)!=hint)tip.SetToolTip(this,hint);
         LayoutStatus(keepBottomRight:true);
     }
     private void LayoutStatus(bool keepBottomRight){
         var anchor=new Point(Right,Bottom);
-        var size=new Size(ScalePx(CardWidth),ScalePx(2*Pad+RowHeight*(third!=null?3:gemini==null?1:2)));
+        var size=new Size(ScalePx(CardWidth),ScalePx(2*Pad+RowHeight*Rows));
         if(ClientSize!=size){
             ClientSize=size;
             if(keepBottomRight)Location=new Point(anchor.X-Width,anchor.Y-Height);

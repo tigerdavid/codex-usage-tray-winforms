@@ -61,6 +61,12 @@ internal static class Agy
             return (p.ExitCode,await output,await errors);
         }catch {try{if(!p.HasExited)p.Kill(true);}catch{} throw;}
     }
+    internal static async Task<bool> GoogleSigned(string file)
+    {
+        var ps=Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
+        const string check="-NoProfile -NonInteractive -Command \"$s=Get-AuthenticodeSignature -LiteralPath $env:TRAY_AGY_CHECK; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '^CN=Google LLC,') { exit 0 }; exit 1\"";
+        return (await Run(ps,check,"",25000,default,false,file)).Exit==0;
+    }
     internal static async Task<bool> Compatible(string file)
     {
         try {
@@ -68,9 +74,7 @@ internal static class Agy
             using var locked=File.OpenRead(file);
             if(Convert.ToHexString(await SHA256.HashDataAsync(locked))==ExeHash)return true;
             // Never run an arbitrary agy.exe from PATH. Check Windows trust and Google publisher first.
-            var ps=Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
-            const string check="-NoProfile -NonInteractive -Command \"$s=Get-AuthenticodeSignature -LiteralPath $env:TRAY_AGY_CHECK; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '^CN=Google LLC,') { exit 0 }; exit 1\"";
-            if((await Run(ps,check,"",25000,default,false,file)).Exit!=0)return false;
+            if(!await GoogleSigned(file))return false;
             var v=await Run(file,"--version","",10000,default);
             var match=Regex.Match(v.Output,@"\b\d+\.\d+\.\d+\b");
             return v.Exit==0 && Version.TryParse(match.Value,out var version) && version>=new Version(1,5,22);
