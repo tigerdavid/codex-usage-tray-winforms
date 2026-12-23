@@ -7,7 +7,7 @@ namespace CodexUsageTray;
 internal record GeminiQuota(double? Short, double? Week, DateTimeOffset? ShortReset, DateTimeOffset? WeekReset, GeminiQuota? Third=null)
 {
     static string Percent(double? n) => n is null ? "—" : n is > 0 and < 1 ? "<1%" : $"{n:0}%";
-    public string Label { get; init; } = "Gemini";
+    public string Label { get; init; } = "Gem AG";
     public string Summary => $"{Label}   5h {Percent(Short)}   周 {Percent(Week)}";
     static string Reset(DateTimeOffset? t) => t?.ToOffset(TimeSpan.FromHours(8)).ToString("MM/dd HH:mm") ?? "—";
     public string Detail => $"重置（北京时间） 5h {Reset(ShortReset)} · 周 {Reset(WeekReset)}";

@@ -55,7 +55,7 @@ internal static class Program
     static DateTimeOffset GeminiNext;
     static Form? SetupWindow;
     static int Generation;
-    static string GeminiLine => !Config.GeminiEnabled ? "" : Gemini == null ? "Gemini   " + GeminiError : Gemini.Summary + (GeminiError == "" ? "" : " · 已过期");
+    static string GeminiLine => !Config.GeminiEnabled ? "" : Gemini == null ? "Gem AG   " + GeminiError : Gemini.Summary + (GeminiError == "" ? "" : " · 已过期");
     static string ThirdLine => Config.GeminiEnabled && Gemini?.Third is {} pool ? pool.Summary + (GeminiError==""?"":" · 已过期") : "";
     static string ThirdDetail => ThirdLine!="" && GeminiError=="" ? Gemini!.Third!.Detail : "";
     static string GeminiDetail => !Config.GeminiEnabled ? "" : Gemini == null ? "" : GeminiError != "" ? $"上次成功 {GeminiSuccess:HH:mm:ss} · {GeminiError}" : Gemini.Detail + $" · 更新 {GeminiSuccess:HH:mm:ss}";
@@ -653,7 +653,7 @@ internal sealed class FloatingForm : Form
         codex=CodexRow(usage,stale,codexError);
         var state=quota==null?(error.Length>7?"查询失败":error):error==""?"":"数据已过期";
         var detail=state!=""?error:$"5h {Reset(quota?.ShortReset)}   7d {Reset(quota?.WeekReset)}";
-        gemini=enabled?new Row("Gemini","5h",Percent(quota?.Short),"7d",Percent(quota?.Week),state,"Gemini   "+detail):null;
+        gemini=enabled?new Row("Gem AG","5h",Percent(quota?.Short),"7d",Percent(quota?.Week),state,"Gem AG   "+detail):null;
         third=enabled && quota?.Third is {} pool ? new Row(pool.Label,"5h",Percent(pool.Short),"7d",Percent(pool.Week),state,
             pool.Label+"   "+(state!=""?error:$"5h {Reset(pool.ShortReset)}   7d {Reset(pool.WeekReset)}")):null;
         webRow=!showWeb?null:new Row("Gem Web","5h",Percent(web?.Short),"7d",Percent(web?.Week),web==null?webState:"","Gemini Web   "+(web?.Detail??webState));
