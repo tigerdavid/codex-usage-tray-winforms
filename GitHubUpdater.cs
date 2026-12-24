@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using System.IO.Compression;
 using System.Net;
 using System.Reflection;
@@ -19,74 +20,89 @@ internal static class GitHubUpdater
     public static string CurrentVersion =>
         (Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0)).ToString(3);
 
+    private const string Releases = "https://github.com/" + Repository + "/releases/";
+    internal record Release(string Tag, string Notes, string? Digest)
+    {
+        public Uri Asset => new(Releases + "download/" + Tag + "/" + AssetName);
+    }
+
+    private static string StableTag(string? tag)
+    {
+        if (tag == null || !Regex.IsMatch(tag, @"\Av[0-9]+\.[0-9]+\.[0-9]+\z") || !Version.TryParse(tag[1..], out _))
+            throw new InvalidDataException("无法识别 GitHub 正式版标签");
+        return tag;
+    }
+
+    internal static async Task<Release> FindRelease(HttpClient client, Version current)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, ReleaseApi);
+            request.Headers.Add("Accept", "application/vnd.github+json");
+            using var response = await client.SendAsync(request, timeout.Token);
+            response.EnsureSuccessStatusCode();
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+            var root = json.RootElement;
+            var tag = StableTag(root.GetProperty("tag_name").GetString());
+            if (ParseVersion(tag) <= current) return new(tag, "", null);
+            foreach (var asset in root.GetProperty("assets").EnumerateArray())
+            {
+                if (asset.GetProperty("name").GetString() != AssetName) continue;
+                var result = new Release(tag, root.TryGetProperty("body", out var body) ? body.GetString() ?? "" : "",
+                    asset.TryGetProperty("digest", out var digest) ? digest.GetString() : null);
+                if (asset.GetProperty("browser_download_url").GetString() != result.Asset.AbsoluteUri)
+                    throw new InvalidDataException("更新包地址与正式版不匹配");
+                if (!string.IsNullOrWhiteSpace(result.Digest)) return result;
+                return result with { Digest = await WebDigest(client, tag) };
+            }
+            throw new InvalidDataException($"{tag} 缺少 {AssetName}");
+        }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException)
+        {
+            // GitHub's website has a separate availability/rate limit from the REST API.
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var page = await client.GetAsync(ReleasePage, HttpCompletionOption.ResponseHeadersRead, limit.Token);
+            page.EnsureSuccessStatusCode();
+            var url = page.RequestMessage?.RequestUri?.AbsoluteUri ?? "";
+            const string prefix = Releases + "tag/";
+            if (!url.StartsWith(prefix, StringComparison.Ordinal)) throw new InvalidDataException("GitHub 未返回本仓库的正式版页面");
+            var tag = StableTag(url[prefix.Length..]);
+            return new(tag, "版本信息来自 GitHub 正式发布页。", ParseVersion(tag) > current ? await WebDigest(client, tag) : null);
+        }
+    }
+
+    private static async Task<string> WebDigest(HttpClient client, string tag)
+    {
+        var url = Releases + "expanded_assets/" + tag;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var response = await client.GetAsync(url, limit.Token);
+        response.EnsureSuccessStatusCode();
+        if (response.RequestMessage?.RequestUri?.AbsoluteUri != url) throw new InvalidDataException("更新包列表地址异常");
+        var html = await response.Content.ReadAsStringAsync(limit.Token);
+        var digests = Regex.Matches(html, @"<clipboard-copy\b[^>]*>", RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1))
+            .Where(m => m.Value.Contains($"aria-label=\"Copy to clipboard digest for {AssetName}\"", StringComparison.Ordinal))
+            .Select(m => Regex.Match(m.Value, "\\svalue=\"(sha256:[a-fA-F0-9]{64})\"").Groups[1].Value).ToArray();
+        if (digests.Length != 1 || digests[0].Length == 0) throw new InvalidDataException("无法确认官方更新包 SHA-256，已停止更新");
+        return digests[0];
+    }
+
     public static async Task<bool> CheckAndPrepareAsync(string proxyUrl, IWin32Window? owner)
     {
         using var client = CreateClient(proxyUrl);
-        using var request = new HttpRequestMessage(HttpMethod.Get, ReleaseApi);
-        request.Headers.Add("Accept", "application/vnd.github+json");
-        request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
-        request.Headers.Add("User-Agent", $"codex-usage-tray-winforms/{CurrentVersion}");
-
-        using var response = await client.SendAsync(request);
-        if (!response.IsSuccessStatusCode)
-        {
-            var errorBody = await response.Content.ReadAsStringAsync();
-            if (response.StatusCode == HttpStatusCode.Forbidden &&
-                (errorBody.Contains("rate limit", StringComparison.OrdinalIgnoreCase) ||
-                 response.ReasonPhrase?.Contains("rate limit", StringComparison.OrdinalIgnoreCase) == true))
-            {
-                var rateLimitAnswer = MessageBox.Show(
-                    owner,
-                    "GitHub API 临时限流，程序无法自动检查更新。\r\n\r\n可以稍后重试，或现在打开 GitHub Release 页面手动下载最新版。\r\n\r\n是否打开下载页面？",
-                    "GitHub 更新",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning);
-                if (rateLimitAnswer == DialogResult.Yes)
-                    Process.Start(new ProcessStartInfo(ReleasePage) { UseShellExecute = true });
-                return false;
-            }
-            response.EnsureSuccessStatusCode();
-        }
-        await using var responseStream = await response.Content.ReadAsStreamAsync();
-        using var release = await JsonDocument.ParseAsync(responseStream);
-
-        var root = release.RootElement;
-        var tag = root.GetProperty("tag_name").GetString() ?? throw new InvalidDataException("GitHub Release 缺少版本号");
-        var latestVersion = ParseVersion(tag);
         var currentVersion = ParseVersion(CurrentVersion);
+        var release = await FindRelease(client, currentVersion);
+        var tag = release.Tag;
+        var latestVersion = ParseVersion(tag);
         if (latestVersion <= currentVersion)
         {
             MessageBox.Show(owner, $"当前版本 v{CurrentVersion} 已是最新版本。", "GitHub 更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
 
-        JsonElement? selectedAsset = null;
-        foreach (var asset in root.GetProperty("assets").EnumerateArray())
-        {
-            var name = asset.GetProperty("name").GetString() ?? "";
-            if (string.Equals(name, AssetName, StringComparison.Ordinal))
-            {
-                selectedAsset = asset;
-                break;
-            }
-            if (selectedAsset is null &&
-                name.StartsWith("CodexUsageTray-WinForms", StringComparison.OrdinalIgnoreCase) &&
-                name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-            {
-                selectedAsset = asset;
-            }
-        }
-        if (selectedAsset is null) throw new InvalidDataException($"Release {tag} 中找不到 CodexUsageTray-WinForms 更新包");
-        var downloadUrl = selectedAsset.Value.GetProperty("browser_download_url").GetString();
-        string? expectedDigest = null;
-        if (selectedAsset.Value.TryGetProperty("digest", out var digestElement)) expectedDigest = digestElement.GetString();
-        if (downloadUrl is null) throw new InvalidDataException($"Release {tag} 的更新包缺少下载地址");
-        if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var assetUri)
-            || assetUri.Scheme != Uri.UriSchemeHttps
-            || !string.Equals(assetUri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("GitHub 返回了不受信任的下载地址");
-
-        var notes = root.TryGetProperty("body", out var body) ? body.GetString() ?? "" : "";
+        var assetUri = release.Asset;
+        var expectedDigest = release.Digest;
+        var notes = release.Notes;
         if (notes.Length > 800) notes = notes[..800] + "…";
         var answer = MessageBox.Show(
             owner,
@@ -131,7 +147,9 @@ internal static class GitHubUpdater
     {
         var handler = new HttpClientHandler { AllowAutoRedirect = true };
         if (!string.IsNullOrWhiteSpace(proxyUrl)) handler.Proxy = new WebProxy(proxyUrl);
-        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(90) };
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(90) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"codex-usage-tray-winforms/{CurrentVersion}");
+        return client;
     }
 
     private static Version ParseVersion(string value)
@@ -142,9 +160,9 @@ internal static class GitHubUpdater
         return version;
     }
 
-    private static void VerifyDigest(string path, string? digest)
+    internal static void VerifyDigest(string path, string? digest)
     {
-        if (string.IsNullOrWhiteSpace(digest)) return;
+        if (string.IsNullOrWhiteSpace(digest)) throw new InvalidDataException("缺少更新包校验值");
         var parts = digest.Split(':', 2);
         if (parts.Length != 2 || !string.Equals(parts[0], "sha256", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Release 使用了不支持的校验格式");

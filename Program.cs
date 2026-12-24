@@ -683,30 +683,66 @@ internal sealed class SettingsForm : Form
     public SettingsForm(AppConfig c, Action<AppConfig> save, Action login,Func<Task> toggleAG,Func<Task> setupAG,Func<Task> toggleWeb,Func<Task> loginWeb)
     {
         cfg = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(c)) ?? new AppConfig();
-        Text=$"Codex Usage Tray   ·   设置   v{GitHubUpdater.CurrentVersion}";
-        StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;
-        AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
-        Font=new Font("Microsoft YaHei UI",9);ClientSize=new Size(550,360);
+        Text=$"设置 · Codex Usage Tray v{GitHubUpdater.CurrentVersion}";
+        StartPosition=FormStartPosition.CenterScreen;
+        AutoScaleMode=AutoScaleMode.Dpi;
+        Font=new Font("Microsoft YaHei UI",9);
+        ClientSize=new Size(640,420);
         var tabs=new TabControl{Dock=DockStyle.Fill,Padding=new Point(14,6)};
         tabs.TabPages.AddRange(new[]{general,accounts,details});Controls.Add(tabs);
-        foreach(TabPage page in tabs.TabPages)page.UseVisualStyleBackColor=true;
-        void LabelAt(string text,int top,int width=240)=>accounts.Controls.Add(new Label{Text=text,Left=20,Top=top,Width=width,Height=30});
-        void Place(Button button,string text,int x,int top,Func<Task> action){
-            button.SetBounds(x,top,112,32);button.Text=text;button.UseVisualStyleBackColor=true;
-            button.Click+=async (_,_)=>await action();accounts.Controls.Add(button);
+        TableLayoutPanel Grid(TabPage page, params float[] widths){
+            page.UseVisualStyleBackColor=true;
+            page.AutoScroll=true;
+            var grid=new TableLayoutPanel {Dock=DockStyle.Top,AutoSize=true,
+                AutoSizeMode=AutoSizeMode.GrowAndShrink,ColumnCount=widths.Length,Padding=new Padding(12)};
+            foreach(var width in widths)grid.ColumnStyles.Add(new ColumnStyle(
+                width==0?SizeType.AutoSize:SizeType.Percent,width));
+            page.Controls.Add(grid);
+            return grid;
         }
-        LabelAt("Codex",30);Place(new Button(),"登录 Codex",400,23,()=>{login();return Task.CompletedTask;});
-        LabelAt("Antigravity  ·  含 Claude/GPT",93);
-        Place(agLogin,"重新设置",278,86,setupAG);Place(agSwitch,"",400,86,toggleAG);
-        LabelAt("Gemini Web",156);Place(webLogin,"重新登录",278,149,loginWeb);Place(webSwitch,"",400,149,toggleWeb);
-        LabelAt("监测开关立即生效。更改代理后，请先在「常规」中保存。",216,500);
-        LabelAt("首次开启 Gemini Web 时，登录后请关闭专用 Chrome 窗口。",246,500);
+        Label Caption(string text)=>new(){Text=text,AutoSize=true,UseMnemonic=false,
+            Anchor=AnchorStyles.Left,Margin=new Padding(6,7,6,7)};
+        var accountGrid=Grid(accounts,100,0,0);
+        void Service(int row,string name,Button primary,string text,Func<Task> action,
+                     Button? secondary=null,string alt="",Func<Task>? other=null){
+            void Place(Button button,int col,string title,Func<Task> handler){
+                button.Anchor=AnchorStyles.Right;button.AutoSize=true;button.MinimumSize=new Size(110,32);
+                button.Padding=new Padding(8,3,8,3);button.Margin=new Padding(5,10,5,10);
+                button.Text=title;button.UseVisualStyleBackColor=true;
+                button.Click+=async (_,_)=>await handler();accountGrid.Controls.Add(button,col,row);
+            }
+            accountGrid.Controls.Add(Caption(name),0,row);
+            if(secondary!=null && other!=null)Place(secondary,1,alt,other);
+            Place(primary,2,text,action);
+        }
+        Service(0,"Codex",new Button(),"登录 Codex",()=>{login();return Task.CompletedTask;});
+        Service(1,"Antigravity  ·  含 Claude/GPT",agSwitch,"",toggleAG,agLogin,"重新设置",setupAG);
+        Service(2,"Gemini Web",webSwitch,"",toggleWeb,webLogin,"重新登录",loginWeb);
+        void Note(int row,string text){
+            var label=Caption(text);accountGrid.Controls.Add(label,0,row);accountGrid.SetColumnSpan(label,3);
+        }
+        Note(3,"监测开关立即生效。更改代理后，请先在「常规」中保存。");
+        Note(4,"首次开启 Gemini Web 时，登录后请关闭专用 Chrome 窗口。");
         SyncAccounts(c,false,false);
-        int y=16;
-        Add("刷新间隔秒", refresh, ref y, cfg.RefreshSeconds.ToString()); Add("代理", proxy, ref y, cfg.ProxyUrl); Add("auth.json", auth, ref y, cfg.AuthPath); Add("超时ms", timeout, ref y, cfg.TimeoutMs.ToString());
-        floating.Left=15; floating.Top=y; floating.Checked=cfg.ShowFloatingWindow; general.Controls.Add(floating); autostart.Left=150; autostart.Top=y; autostart.Checked=cfg.AutoStart; general.Controls.Add(autostart); notify.Left=270; notify.Top=y; notify.Checked=cfg.NotificationsEnabled; general.Controls.Add(notify); y+=32;
-        Add("通知阈值%", threshold, ref y, cfg.NotifyThresholdPercent.ToString()); Add("通知冷却分钟", cooldown, ref y, cfg.NotifyCooldownMinutes.ToString());
-        Button btn=new(){Text="保存并刷新", Left=15, Top=y+3, Width=120, Height=32};
+        var fields=Grid(general,0,100);
+        void Field(int row,string name,TextBox box,string value){
+            fields.Controls.Add(Caption(name),0,row);
+            box.Text=value;box.Anchor=AnchorStyles.Left|AnchorStyles.Right;box.Margin=new Padding(6,6,6,6);
+            fields.Controls.Add(box,1,row);
+        }
+        Field(0,"刷新间隔（秒）",refresh,cfg.RefreshSeconds.ToString());
+        Field(1,"代理",proxy,cfg.ProxyUrl);
+        Field(2,"auth.json",auth,cfg.AuthPath);
+        Field(3,"超时（ms）",timeout,cfg.TimeoutMs.ToString());
+        var options=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Top};
+        floating.Checked=cfg.ShowFloatingWindow;autostart.Checked=cfg.AutoStart;notify.Checked=cfg.NotificationsEnabled;
+        foreach(var option in new[]{floating,autostart,notify}){
+            option.AutoSize=true;option.Margin=new Padding(3,6,18,6);options.Controls.Add(option);
+        }
+        fields.Controls.Add(options,0,4);fields.SetColumnSpan(options,2);
+        Field(5,"通知阈值（%）",threshold,cfg.NotifyThresholdPercent.ToString());
+        Field(6,"通知冷却（分钟）",cooldown,cfg.NotifyCooldownMinutes.ToString());
+        Button btn=new(){Text="保存并刷新",AutoSize=true,Padding=new Padding(12,4,12,4),Margin=new Padding(6,10,6,6)};
         btn.Click += (_,_) => {
             if (!int.TryParse(refresh.Text, out var refreshSeconds) || refreshSeconds is < 10 or > 3600
                 || !int.TryParse(timeout.Text, out var timeoutMs) || timeoutMs is < 3000 or > 120000
@@ -718,17 +754,33 @@ internal sealed class SettingsForm : Form
             }
             cfg.RefreshSeconds=refreshSeconds; cfg.ProxyUrl=proxy.Text; cfg.AuthPath=auth.Text; cfg.TimeoutMs=timeoutMs; cfg.ShowFloatingWindow=floating.Checked; cfg.AutoStart=autostart.Checked; cfg.NotificationsEnabled=notify.Checked; cfg.NotifyThresholdPercent=thresholdPercent; cfg.NotifyCooldownMinutes=cooldownMinutes; save(cfg);
         };
-        general.Controls.Add(btn); y+=45;
-        details.AutoScroll=true;
+        fields.Controls.Add(btn,0,7);fields.SetColumnSpan(btn,2);
+        var status=Grid(details,100);
         for(int i=0;i<lines.Length;i++){
-            var line=lines[i]=new Label{Left=16,Top=14+i/2*72+i%2*24,Width=495,Height=i%2==0?24:44,AutoEllipsis=true,UseMnemonic=false};
+            var line=lines[i]=Caption("");
+            line.Anchor=AnchorStyles.Left|AnchorStyles.Right;
+            line.Margin=i%2==0?new Padding(6,6,6,2):new Padding(6,2,6,12);
             if(i%2==0)line.Font=new Font(Font,FontStyle.Bold);else line.ForeColor=SystemColors.GrayText;
-            details.Controls.Add(line);
+            status.Controls.Add(line,0,i);
         }
+        void FitWindow(){
+            var area=Screen.FromControl(this).WorkingArea;
+            int unit=Math.Max(Font.Height,LogicalToDeviceUnits(16));
+            MinimumSize=new Size(Math.Min(area.Width,unit*26),Math.Min(area.Height,unit*15));
+            Size=SizeFromClientSize(new Size(unit*33,unit*23));
+            Size=new Size(Math.Min(Width,area.Width),Math.Min(Height,area.Height));
+            CenterToScreen();
+        }
+        Load+=(_,_)=>FitWindow();
+        FontChanged+=(_,_)=>{
+            for(int i=0;i<lines.Length;i+=2)lines[i].Font=new Font(Font,FontStyle.Bold);
+            FitWindow();
+        };
     }
-    private void Add(string label, TextBox box, ref int y, string value) { general.Controls.Add(new Label{Text=label, Left=15, Top=y+4, Width=95}); box.Left=120; box.Top=y; box.Width=390; box.Text=value; general.Controls.Add(box); y+=32; }
     public void SetStatus(params (string Title,string Detail)[] groups){
         if(IsDisposed)return;
+        var panel=lines[0].Parent!;
+        panel.SuspendLayout();
         int i=0;
         foreach(var row in groups){
             if(string.IsNullOrWhiteSpace(row.Title))continue;
@@ -736,5 +788,7 @@ internal sealed class SettingsForm : Form
             lines[i++].Text=row.Detail;
         }
         while(i<lines.Length)lines[i++].Text="";
+        foreach(var line in lines)line.Visible=line.Text.Length>0;
+        panel.ResumeLayout(true);
     }
 }
